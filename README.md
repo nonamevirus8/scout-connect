@@ -11,11 +11,22 @@ header counters/FAQ/Dark mode, hero, Scout/Rover/Any matching card, AI Standby
 + Become Friends cards, footer; chat screen with timer pill, icebreaker pill,
 bubbles, reactions, Next Stranger/End Chat/Report/Block.
 
-> **Honest status: NOT live.** No Supabase project, Cloudflare Pages deployment,
-> Worker, or Turnstile keys are connected yet. The frontend builds and shows an
-> honest "backend not connected" notice (counters `—`, entry/chat disabled)
-> until the env vars below are set. SQL was written and reviewed but not yet
-> executed against a live Supabase project — run the RLS test pass after applying.
+> **Honest status (2026-12-26): Rover chat live, report/admin + Scout
+> moderator activation pending secrets/migration.**
+> Live: https://scout-connect.pages.dev (200), Supabase project
+> `uoslsgcjnagelyshhkaa` with schema + direct Rover entry applied,
+> two-client matching API test PASS, Turnstile widget + Worker
+> https://scout-connect-api.rubo.workers.dev deployed (invalid token = 403).
+> Code-complete but **not yet activated**: moderator room UI/heartbeat,
+> admin moderator management, and report/admin — these need (1) migration
+> `supabase/migrations/20261226_moderator_admin.sql` run in Supabase SQL
+> Editor, (2) real `SUPABASE_SERVICE_ROLE_KEY` + fresh `ADMIN_KEY` set as
+> Worker secrets (never in git/chat/frontend), (3) Worker redeploy, and
+> (4) frontend rebuild/redeploy with the public env vars below. Until then
+> `GET /api/health` on the Worker reports which secrets are missing
+> (booleans only), and report/admin fail closed with 503. Scout (under-18)
+> direct entry stays closed until leader verification + a live flagged
+> moderator are in place.
 
 ## Age-separated architecture (non-negotiable)
 
@@ -50,8 +61,8 @@ no contact details anywhere — pseudonym + country + unit code only.
 ```
 src/App.tsx                  homepage (mockup), entry flows, lobbies, friends, leaderboard
 src/components/RoverChat.tsx 1:1 timed chat, friend request, report/block
-src/components/ScoutRoom.tsx moderated group room
-src/components/Admin.tsx     /admin — reports by pool, strikes, rooms w/o moderator, Jamboree
+src/components/ScoutRoom.tsx moderated group room + moderator open/heartbeat/close
+src/components/Admin.tsx     /admin — reports, strikes, moderators, rooms, Jamboree
 src/components/Turnstile.tsx
 src/lib/                     device token, Supabase client
 supabase/schema.sql          full schema: tables, RLS, RPCs, triggers, seeds
@@ -61,21 +72,25 @@ worker/wrangler.toml         cron: weekly leaderboard refresh
 
 ## Deploy
 
-1. **Supabase** (free tier): create project → SQL Editor → run
-   `supabase/schema.sql`. Create invite/roster codes by inserting hashed codes
-   into `invite_codes` (sha256 hex of the code; Scout codes must carry the
-   troop leader's member id as `leader_id`). Flag adult leaders:
-   `update members set is_moderator = true where id = '…';` and create their
-   `scout_rooms` rows.
+1. **Supabase**: project `uoslsgcjnagelyshhkaa` exists; schema + direct
+   entry applied. Run `supabase/migrations/20261226_moderator_admin.sql`
+   in the SQL Editor (raw: https://raw.githubusercontent.com/nonamevirus8/scout-connect/main/supabase/migrations/20261226_moderator_admin.sql).
+   Flag adult moderators from `/admin` (Moderators section) once secrets
+   are set — never by hand-editing flags for unverified people.
 2. **Turnstile**: create a free widget; note site key + secret key.
-3. **Worker**: set `SUPABASE_URL` + `ALLOWED_ORIGIN` in `worker/wrangler.toml`,
-   then secrets (never in git/frontend):
-   `wrangler secret put SUPABASE_SERVICE_ROLE_KEY`, `TURNSTILE_SECRET_KEY`,
-   `ADMIN_KEY`. Deploy: `cd worker && wrangler deploy`.
-4. **Pages**: build `npm run build`, output `dist`, SPA fallback for `/admin`.
-   Env: `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY` (anon only),
-   `VITE_TURNSTILE_SITE_KEY`, `VITE_API_URL` (Worker URL). Redeploy after
-   setting env — Vite bakes them in at build time.
+3. **Worker secrets** (dashboard or `wrangler secret put`, never in
+   git/chat/frontend): `SUPABASE_SERVICE_ROLE_KEY` (Supabase Settings →
+   API → service_role), a freshly generated `ADMIN_KEY` (store it in the
+   secure vault; the earlier local copy was lost), `TURNSTILE_SECRET_KEY`
+   (already set). Redeploy the Worker, then check
+   `GET https://scout-connect-api.rubo.workers.dev/api/health` —
+   `report_admin_ready` must be `true`.
+4. **Pages rebuild** with public env only:
+   `VITE_SUPABASE_URL=https://uoslsgcjnagelyshhkaa.supabase.co`,
+   `VITE_SUPABASE_ANON_KEY=<anon/publishable key>`,
+   `VITE_TURNSTILE_SITE_KEY=0x4AAAAAAHBemeMx0bAC_lcD`,
+   `VITE_API_URL=https://scout-connect-api.rubo.workers.dev`,
+   then redeploy `dist` to Pages project `scout-connect`.
 5. Replace `[support email placeholder]` in the terms/banned screens.
 
 ## Safety systems

@@ -20,6 +20,16 @@ interface Report {
   reported_banned_at?: string | null
 }
 interface Daily { day: string; pool?: string | null; category?: string | null; total: number }
+interface Moderator {
+  member_id: string
+  pseudonym: string
+  country?: string | null
+  unit_code?: string | null
+  banned_at?: string | null
+  active_room_id?: string | null
+  active_room_title?: string | null
+  moderator_present?: boolean | null
+}
 interface RoomAlert {
   room_id: string
   title?: string | null
@@ -38,6 +48,9 @@ export default function Admin() {
   const [note, setNote] = useState<string | null>(null)
   const [loaded, setLoaded] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [moderators, setModerators] = useState<Moderator[]>([])
+  const [modMemberId, setModMemberId] = useState('')
+  const [roomTitle, setRoomTitle] = useState('Icebreaker Room')
   const [jamboreeOn, setJamboreeOn] = useState(false)
   const [eventTag, setEventTag] = useState('')
 
@@ -78,6 +91,10 @@ export default function Admin() {
       setDaily(dailyRows)
       setRooms(roomRows)
       try {
+        const mm = await call('/api/admin/moderators')
+        setModerators((mm.moderators as Moderator[]) ?? [])
+      } catch { /* moderator list simply stays empty until migration runs */ }
+      try {
         const c = await call('/api/admin/config')
         setJamboreeOn(Boolean(c.jamboree_mode))
         setEventTag(typeof c.event_tag === 'string' ? c.event_tag : '')
@@ -101,6 +118,17 @@ export default function Admin() {
     } finally {
       setBusy(false)
     }
+  }
+
+  async function moderatorAct(path: string, body: unknown, label: string) {
+    setError(null); setNote(null); setBusy(true)
+    try {
+      await call(path, body)
+      setNote(label)
+      await load()
+    } catch (e) {
+      setError(errorMessage(e, 'Moderator action failed.'))
+    } finally { setBusy(false) }
   }
 
   async function saveConfig() {
@@ -156,6 +184,67 @@ export default function Admin() {
             </label>
             <button type="button" className="primary" disabled={busy} onClick={() => void saveConfig()}>
               Save event mode
+            </button>
+
+            <h2>Moderators ({moderators.length})</h2>
+            <p className="muted">Flag only verified adult Rovers you trust to supervise
+              Scout rooms. Unflagging closes their active room immediately. A room
+              accepts Scouts only while the moderator heartbeat is live in the app.</p>
+            {moderators.length === 0 ? (
+              <p className="muted">No flagged moderators yet.</p>
+            ) : (
+              <ul className="daily">
+                {moderators.map((m) => (
+                  <li key={m.member_id}>
+                    <strong>{m.pseudonym}</strong>
+                    {m.country ? ` · ${m.country}` : ''}
+                    {m.unit_code ? ` · ${m.unit_code}` : ''}
+                    {m.banned_at ? ' · BANNED' : ''}
+                    {m.active_room_id
+                      ? ` · room: ${m.active_room_title ?? m.active_room_id}` +
+                        (m.moderator_present ? ' (moderator live ✓)' : ' (heartbeat stale)')
+                      : ' · no active room'}
+                    <br /><span className="muted">{m.member_id}</span>
+                    <span className="row tight">
+                      <button type="button" className="ghost small" disabled={busy}
+                        onClick={() => void moderatorAct('/api/admin/rooms/create',
+                          { moderator_id: m.member_id, title: roomTitle.trim() || 'Icebreaker Room' },
+                          'Scout room created. The moderator must open it in the app before Scouts can join.')}>
+                        Create room
+                      </button>
+                      {m.active_room_id && (
+                        <button type="button" className="ghost small" disabled={busy}
+                          onClick={() => void moderatorAct('/api/admin/rooms/close',
+                            { room_id: m.active_room_id }, 'Scout room closed.')}>
+                          Close room
+                        </button>
+                      )}
+                      <button type="button" className="ghost small" disabled={busy}
+                        onClick={() => void moderatorAct('/api/admin/moderators/set',
+                          { member_id: m.member_id, is_moderator: false },
+                          'Moderator flag removed; any active room was closed.')}>
+                        Remove moderator
+                      </button>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <label className="field">
+              <span>Member id to flag as moderator (adult Rover only)</span>
+              <input value={modMemberId} autoComplete="off" placeholder="member uuid"
+                onChange={(e) => setModMemberId(e.target.value)} />
+            </label>
+            <label className="field">
+              <span>New room title</span>
+              <input value={roomTitle} maxLength={80}
+                onChange={(e) => setRoomTitle(e.target.value)} />
+            </label>
+            <button type="button" className="primary" disabled={busy || !modMemberId.trim()}
+              onClick={() => void moderatorAct('/api/admin/moderators/set',
+                { member_id: modMemberId.trim(), is_moderator: true },
+                'Moderator flagged. They can now open a moderated Scout room.')}>
+              Flag as moderator
             </button>
 
             <h2>Rooms without a moderator ({rooms.length})</h2>

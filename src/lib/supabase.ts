@@ -26,6 +26,7 @@ export interface Member {
   pool: Pool
   banned_at?: string | null
   banned?: boolean | null
+  is_moderator?: boolean | null
 }
 
 export interface MatchInfo {
@@ -69,6 +70,9 @@ export interface ScoutRoomInfo {
   title?: string | null
   moderatorPresent: boolean | null
   memberCount: number | null
+  moderatorId?: string | null
+  moderatorPseudonym?: string | null
+  active?: boolean | null
 }
 
 /* RPC return shapes are normalised here so components stay simple and the
@@ -120,6 +124,7 @@ export function parseMember(data: unknown, fallback: Omit<Member, 'id'>): Member
     pool: poolRaw === 'scout' || poolRaw === 'rover' ? poolRaw : fallback.pool,
     banned_at: str(row, 'banned_at'),
     banned: bool(row, 'banned', 'is_banned'),
+    is_moderator: bool(row, 'is_moderator', 'isModerator'),
   }
 }
 
@@ -175,11 +180,16 @@ export function parseScoutRoom(data: unknown): ScoutRoomInfo | null {
   if (!row) return null
   const roomId = str(row, 'room_id', 'id', 'roomId')
   if (!roomId) return null
+  const mod = (row.moderator && typeof row.moderator === 'object')
+    ? row.moderator as Row : null
   return {
     roomId,
     title: str(row, 'title', 'name', 'room_name'),
     moderatorPresent: bool(row, 'moderator_present', 'has_moderator', 'moderated'),
     memberCount: num(row, 'member_count', 'members', 'participant_count'),
+    moderatorId: str(row, 'moderator_id') ?? (mod ? str(mod, 'id') : null),
+    moderatorPseudonym: mod ? str(mod, 'pseudonym') : null,
+    active: bool(row, 'active'),
   }
 }
 

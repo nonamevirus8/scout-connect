@@ -20,6 +20,11 @@
 //   GET  /api/admin/config       Jamboree mode state
 //   POST /api/admin/config       { jamboree_mode, event_tag }
 //   POST /api/admin/leaderboard/refresh   manual weekly-refresh trigger
+//   GET  /api/admin/moderators            flagged moderators + room state
+//   POST /api/admin/moderators/set        { member_id, is_moderator }
+//   POST /api/admin/rooms/create          { moderator_id, title, unit_code }
+//   POST /api/admin/rooms/close           { room_id }
+//   GET  /api/health                      configured booleans (no secrets)
 // Admin routes require the x-admin-key header (constant-time compared).
 // Cron (wrangler.toml): Mondays 00:05 UTC refresh_unit_leaderboard().
 
@@ -166,6 +171,12 @@ async function readJson(req: Request): Promise<Record<string, unknown>> {
 
 const str = (v: unknown): string | null =>
   typeof v === 'string' && v.trim() !== '' ? v.trim() : null
+
+// A placeholder secret (e.g. "not-configured") must fail closed with a
+// clear 503, never be sent to Supabase as if it were a real key.
+const secretReady = (v: string | undefined): boolean =>
+  typeof v === 'string' && v.trim().length >= 20 &&
+  !/not-configured|placeholder|changeme/i.test(v)
 
 // ---------------------------------------------------------------- report
 interface MemberRow {
@@ -368,6 +379,12 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
     const rooms = await rpc(env, 'admin_rooms_without_moderator', {})
     return json(req, env, { ok: true, rooms_without_moderator: rooms, rooms })
   }
+  if (path === '/api/admin/moderators' && req.method === 'GET') {
+    return json(req, env, {
+      ok: true,
+      moderators: await rpc(env, 'admin_list_moderators', {}),
+    })
+  }
   if (path === '/api/admin/config' && req.method === 'GET') {
     const rows = await restGet<{ jamboree_mode: boolean; event_tag: string | null }>(
       env,
@@ -384,6 +401,38 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
       p_event_tag: str(body.event_tag),
     })
     return json(req, env, result)
+  }
+  if (path === '/api/admin/moderators/set') {
+    const memberId = str(body.member_id)
+    if (!memberId || !UUID_RE.test(memberId)) {
+      return fail(req, env, 'A valid member_id is required.', 400)
+    }
+    if (typeof body.is_moderator !== 'boolean') {
+      return fail(req, env, 'is_moderator must be true or false.', 400)
+    }
+    return json(req, env, await rpc(env, 'admin_set_moderator', {
+      p_member_id: memberId, p_is_moderator: body.is_moderator,
+    }))
+  }
+  if (path === '/api/admin/rooms/create') {
+    const moderatorId = str(body.moderator_id)
+    if (!moderatorId || !UUID_RE.test(moderatorId)) {
+      return fail(req, env, 'A valid moderator_id is required.', 400)
+    }
+    return json(req, env, await rpc(env, 'admin_create_scout_room', {
+      p_moderator_id: moderatorId,
+      p_title: str(body.title)?.slice(0, 80) ?? null,
+      p_unit_code: str(body.unit_code)?.slice(0, 64) ?? null,
+    }))
+  }
+  if (path === '/api/admin/rooms/close') {
+    const roomId = str(body.room_id)
+    if (!roomId || !UUID_RE.test(roomId)) {
+      return fail(req, env, 'A valid room_id is required.', 400)
+    }
+    return json(req, env, await rpc(env, 'admin_close_scout_room', {
+      p_room_id: roomId,
+    }))
   }
   if (path === '/api/admin/leaderboard/refresh') {
     const rows = await rpc(env, 'refresh_unit_leaderboard', {})
@@ -414,8 +463,35 @@ export default {
       return new Response(null, { status: 204, headers: corsHeaders(req, env) })
     }
     try {
-      if (!env.SUPABASE_URL || !env.SUPABASE_SERVICE_ROLE_KEY) {
+      if (url.pathname === '/api/health' && req.method === 'GET') {
+        return json(req, env, {
+          ok: true,
+          supabase_url: Boolean(env.SUPABASE_URL),
+          service_role_key: secretReady(env.SUPABASE_SERVICE_ROLE_KEY),
+          turnstile_secret: secretReady(env.TURNSTILE_SECRET_KEY),
+          admin_key: secretReady(env.ADMIN_KEY),
+          report_admin_ready: Boolean(env.SUPABASE_URL) &&
+            secretReady(env.SUPABASE_SERVICE_ROLE_KEY) &&
+            secretReady(env.TURNSTILE_SECRET_KEY) &&
+            secretReady(env.ADMIN_KEY),
+        })
+      }
+      if (!env.SUPABASE_URL) {
         return fail(req, env, 'Worker is not configured yet.', 503)
+      }
+      if ((url.pathname === '/api/report' ||
+           url.pathname.startsWith('/api/admin/')) &&
+          !secretReady(env.SUPABASE_SERVICE_ROLE_KEY)) {
+        return fail(
+          req, env,
+          'Report/admin backend secret is not configured yet. ' +
+            'Set SUPABASE_SERVICE_ROLE_KEY as a Worker secret.',
+          503,
+        )
+      }
+      if (url.pathname.startsWith('/api/admin/') &&
+          !secretReady(env.ADMIN_KEY)) {
+        return fail(req, env, 'Admin key secret is not configured yet.', 503)
       }
       if (url.pathname === '/api/turnstile/verify' && req.method === 'POST') {
         const body = await readJson(req)

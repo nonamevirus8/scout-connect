@@ -15,7 +15,7 @@ import {
  *  - Scout (under-18): roster code from a leader, moderated group rooms only.
  * "Any" on the home card only means "use my own pool" — it never mixes pools. */
 
-type View = 'home' | 'rover' | 'scout' | 'banned'
+type View = 'home' | 'rover' | 'scout' | 'moderator' | 'banned'
 type PoolChoice = Pool | 'any'
 type ModalKind = 'about' | 'safety' | 'faq' | 'contact' | 'privacy' | null
 
@@ -217,9 +217,9 @@ export default function App() {
         onBack={() => { setFriendMatch(null); setView('home') }}
         onBanned={() => setView('banned')} />
     )
-  } else if (view === 'scout' && member) {
+  } else if ((view === 'scout' || view === 'moderator') && member) {
     body = (
-      <ScoutRoom member={member}
+      <ScoutRoom member={member} mode={view === 'moderator' ? 'moderator' : 'scout'}
         theme={theme} onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
         onBack={() => setView('home')}
         onBanned={() => setView('banned')} />
@@ -354,6 +354,17 @@ export default function App() {
             <button type="button" className="primary" onClick={() => { setFriendMatch(null); setView('rover') }}>
               Back to Rover lobby
             </button>
+            {member.is_moderator && (
+              <>
+                <h3>Moderator</h3>
+                <p className="muted">You are a flagged adult moderator. Open your Scout
+                  icebreaker room and keep the tab open — Scouts can join only while
+                  your heartbeat is live.</p>
+                <button type="button" className="primary" onClick={() => setView('moderator')}>
+                  Open moderated Scout room
+                </button>
+              </>
+            )}
           </section>
         )}
 
@@ -389,7 +400,7 @@ export default function App() {
     )
   }
 
-  const inChatView = view === 'rover' || view === 'scout'
+  const inChatView = view === 'rover' || view === 'scout' || view === 'moderator'
   return (
     <div className="shell">
       {!inChatView && header}

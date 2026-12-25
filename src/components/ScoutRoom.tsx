@@ -12,8 +12,9 @@ import {
 interface Participant { key: string; pseudonym: string; country: string; role: string }
 interface RoomMsg { id: string; senderKey: string; pseudonym: string; text: string; mine: boolean; at: number }
 
-export default function ScoutRoom({ member, theme, onToggleTheme, onBack, onBanned }: {
+export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme, onBack, onBanned }: {
   member: Member
+  mode?: 'scout' | 'moderator'
   theme?: 'light' | 'dark'
   onToggleTheme?: () => void
   onBack: () => void
@@ -35,9 +36,11 @@ export default function ScoutRoom({ member, theme, onToggleTheme, onBack, onBann
   const myKey = useRef(`${member.id}-${crypto.randomUUID().slice(0, 8)}`)
   const bottomRef = useRef<HTMLDivElement>(null)
 
-  const moderatorHere =
-    participants.some((p) => /moderator|leader/i.test(p.role)) ||
-    (participants.length === 0 && room?.moderatorPresent === true)
+  const isModerator = mode === 'moderator'
+  // Server-authoritative only: moderator heartbeat freshness from
+  // join/open/scout_room_status. Presence role claims are display-only
+  // and never trusted for safeguarding.
+  const moderatorHere = isModerator || room?.moderatorPresent === true
 
   async function join() {
     setError(null); setNoRoom(false)
@@ -47,7 +50,11 @@ export default function ScoutRoom({ member, theme, onToggleTheme, onBack, onBann
     try {
       await verifyTurnstileToken(token)
       setToken(null); setWidgetKey((k) => k + 1)
-      const { data, error: err } = await supabase.rpc('join_scout_room')
+      const { data, error: err } = isModerator
+        ? await supabase.rpc('moderator_open_room', {
+            p_title: 'Icebreaker Room', p_unit_code: member.unit_code ?? null,
+          })
+        : await supabase.rpc('join_scout_room')
       if (err) {
         if (isBannedError(err)) { onBanned(); return }
         throw err
@@ -103,7 +110,7 @@ export default function ScoutRoom({ member, theme, onToggleTheme, onBack, onBann
           void ch.track({
             pseudonym: member.pseudonym,
             country: member.country,
-            role: 'member',
+            role: isModerator ? 'moderator' : 'member',
             joined_at: new Date().toISOString(),
           })
         }
@@ -118,19 +125,59 @@ export default function ScoutRoom({ member, theme, onToggleTheme, onBack, onBann
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [room?.roomId])
 
+  /* Moderator heartbeat every 30s (server expires presence after 90s);
+   * everyone polls server room status so a stale moderator pauses chat. */
+  useEffect(() => {
+    if (!room || !supabase) return
+    let cancelled = false
+    async function tick() {
+      if (!supabase || !room) return
+      try {
+        if (isModerator) {
+          await supabase.rpc('moderator_heartbeat', { p_room_id: room.roomId })
+        }
+        const { data, error: err } = await supabase.rpc('scout_room_status', {
+          p_room_id: room.roomId,
+        })
+        if (cancelled || err) return
+        const info = parseScoutRoom(data)
+        if (info) {
+          setRoom((r) => (r ? {
+            ...r,
+            moderatorPresent: info.moderatorPresent,
+            memberCount: info.memberCount ?? r.memberCount,
+            active: info.active,
+          } : r))
+          if (info.active === false) {
+            setError('This room has been closed by the moderator or an admin.')
+          }
+        }
+      } catch { /* next tick retries; stale status pauses sending */ }
+    }
+    void tick()
+    const id = window.setInterval(() => void tick(), 30000)
+    return () => { cancelled = true; window.clearInterval(id) }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [room?.roomId, isModerator])
+
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
   }, [messages])
 
   async function leave() {
-    if (room && supabase) await supabase.rpc('leave_scout_room', { p_room_id: room.roomId })
+    if (room && supabase) {
+      await supabase.rpc(
+        isModerator ? 'moderator_close_room' : 'leave_scout_room',
+        { p_room_id: room.roomId },
+      )
+    }
     setRoom(null)
     onBack()
   }
 
   function send() {
     const text = draft.trim()
-    if (!text || !room) return
+    if (!text || !room || !moderatorHere || room.active === false) return
     const msg: RoomMsg = {
       id: crypto.randomUUID(), senderKey: myKey.current,
       pseudonym: member.pseudonym, text: text.slice(0, 2000), mine: true, at: Date.now(),
@@ -161,12 +208,19 @@ export default function ScoutRoom({ member, theme, onToggleTheme, onBack, onBann
               onClick={onToggleTheme}>{theme === 'dark' ? 'Light mode' : 'Dark mode'}</button>
           )}
         </div>
-        <h2 id="scout-lobby-title">Scout icebreaker rooms</h2>
+        <h2 id="scout-lobby-title">{isModerator ? 'Moderate a Scout room' : 'Scout icebreaker rooms'}</h2>
+        {isModerator ? (
+          <p className="muted">You are a flagged adult <strong>moderator</strong> ({member.pseudonym}).
+            Opening a room starts your server heartbeat; Scouts can only join while it stays
+            fresh. Keep this tab open, supervise the group, and close the room when you leave.
+            No private messages exist in Scout rooms.</p>
+        ) : (
         <p className="muted">You are in the <strong>Scout pool</strong> as{' '}
           <strong>{member.pseudonym}</strong> ({member.country}). Scouts meet only in
           leader-mediated, moderated <strong>group</strong> rooms — there is no 1:1 chat,
           no friend requests and no private messages in this pool, and you are never
           matched with the Rover (18–25) pool.</p>
+        )}
         {error && <p className="notice error" role="alert">{error}</p>}
         {noRoom && (
           <p className="notice" role="alert">
@@ -178,7 +232,8 @@ export default function ScoutRoom({ member, theme, onToggleTheme, onBack, onBann
         <Turnstile key={widgetKey} onToken={setToken} />
         <button type="button" className="primary big" disabled={!token || joining || !turnstileConfigured}
           onClick={() => void join()}>
-          {joining ? 'Joining…' : 'Join an Icebreaker Room'}
+          {joining ? (isModerator ? 'Opening…' : 'Joining…')
+            : isModerator ? 'Open my moderated room' : 'Join an Icebreaker Room'}
         </button>
         <p className="muted small">Use your pseudonym only. Never share your real name, school,
           address, photos or contact details — in the room or anywhere else.</p>
@@ -204,17 +259,20 @@ export default function ScoutRoom({ member, theme, onToggleTheme, onBack, onBann
             <button type="button" className="theme-pill" aria-pressed={theme === 'dark'}
               onClick={onToggleTheme}>{theme === 'dark' ? 'Light mode' : 'Dark mode'}</button>
           )}
-          <button type="button" className="danger" onClick={() => void leave()}>Leave</button>
+          <button type="button" className="danger" onClick={() => void leave()}>
+            {isModerator ? 'Close room' : 'Leave'}</button>
         </div>
       </div>
 
+      {error && <p className="notice error" role="alert">{error}</p>}
       {moderatorHere ? (
-        <p className="notice success" role="status">🛡 A moderator is present in this room.
-          Be kind, use pseudonyms only, and report anything that feels wrong.</p>
+        <p className="notice success" role="status">🛡 {isModerator
+          ? 'You are moderating this room. Your heartbeat is live — keep this tab open.'
+          : 'A moderator is present in this room. Be kind, use pseudonyms only, and report anything that feels wrong.'}</p>
       ) : (
-        <p className="notice error" role="alert">Moderator presence is not confirmed in this
-          room right now. Do not share anything personal — leave and tell your leader or
-          guardian if anything feels wrong.</p>
+        <p className="notice error" role="alert">Room paused — moderator presence is not
+          confirmed by the server right now, so sending is disabled. Do not share anything
+          personal — leave and tell your leader or guardian if anything feels wrong.</p>
       )}
 
       {icebreaker && <p className="icebreaker-pill">Icebreaker: {icebreaker}</p>}
@@ -274,12 +332,15 @@ export default function ScoutRoom({ member, theme, onToggleTheme, onBack, onBann
       <form className="composer" onSubmit={(e) => { e.preventDefault(); send() }}>
         <label className="sr-only" htmlFor="scout-msg">Message to the room</label>
         <input id="scout-msg" value={draft} maxLength={2000} autoComplete="off"
-          placeholder="Type a message..." onChange={(e) => setDraft(e.target.value)} />
-        <button type="submit" className="primary" disabled={!draft.trim()}>Send</button>
+          placeholder={moderatorHere ? 'Type a message...' : 'Paused — waiting for moderator'}
+          disabled={!moderatorHere || room.active === false}
+          onChange={(e) => setDraft(e.target.value)} />
+        <button type="submit" className="primary"
+          disabled={!draft.trim() || !moderatorHere || room.active === false}>Send</button>
       </form>
 
       {reportTarget && (
-        <ReportDialog pool="scout" roomId={room.roomId} reportedPseudonym={reportTarget}
+        <ReportDialog pool={isModerator ? 'rover' : 'scout'} roomId={room.roomId} reportedPseudonym={reportTarget}
           onClose={() => setReportTarget(null)} />
       )}
     </section>
