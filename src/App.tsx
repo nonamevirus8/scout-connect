@@ -3,7 +3,7 @@ import RoverChat from './components/RoverChat'
 import ScoutRoom from './components/ScoutRoom'
 import { getDeviceToken } from './lib/deviceToken'
 import {
-  backendConnected, firstRow, parseMatch,
+  backendConnected, errorMessage, firstRow, parseMatch, parseMember,
   parsePublicStats, supabase,
   type Friend, type LeaderRow, type MatchInfo, type Member, type Pool,
   type PublicStats, type Streak,
@@ -69,6 +69,7 @@ export default function App() {
   const [member, setMember] = useState<Member | null>(null)
   const [savedProfile, setSavedProfile] = useState<SavedProfile | null>(() => loadProfile())
   const [error, setError] = useState<string | null>(null)
+  const [starting, setStarting] = useState(false)
   const [friendMatch, setFriendMatch] = useState<MatchInfo | null>(null)
   const [friends, setFriends] = useState<Friend[]>([])
   const [streak, setStreak] = useState<Streak | null>(null)
@@ -136,26 +137,33 @@ export default function App() {
   useEffect(() => { if (view === 'home') void loadHome() }, [view, loadHome])
 
 
-  function startChatting() {
+  async function startChatting() {
     setError(null)
     if (!safetyChecked) { setError('Please tick the safety box first — pseudonyms only, never share personal details.'); return }
-    if (!backendConnected) { setError('Backend is not connected yet, so chat is disabled.'); return }
-    // No entry form: Start goes straight to the chat lobby with an
-    // auto-generated pseudonym. "Any" stays within the saved pool
-    // (default Rover) and never mixes Scout/Rover pools.
+    if (!supabase || !backendConnected) { setError('Backend is not connected yet, so chat is disabled.'); return }
     const pool: Pool = poolChoice === 'any' ? (savedProfile?.pool ?? 'rover') : poolChoice
+    if (pool === 'scout') {
+      setError('Scout Circle is not open for direct entry. Under-18 rooms stay closed until leader verification and a live moderator are ready.')
+      return
+    }
     const pseudonym = savedProfile?.pool === pool
       ? savedProfile.pseudonym
-      : `${pool === 'rover' ? 'Rover' : 'Scout'}-${Math.floor(1000 + Math.random() * 9000)}`
-    const profile: SavedProfile = {
-      id: savedProfile?.pool === pool ? savedProfile.id : undefined,
-      pseudonym, country: 'BD', unit_code: savedProfile?.unit_code ?? 'DIRECT', pool,
-    }
-    try { localStorage.setItem(PROFILE_KEY, JSON.stringify(profile)) } catch { /* ignore */ }
-    setSavedProfile(profile)
-    setMember({ id: profile.id ?? getDeviceToken(), pseudonym, country: 'BD', unit_code: profile.unit_code, pool })
-    setFriendMatch(null)
-    setView(pool)
+      : `Rover-${Math.floor(1000 + Math.random() * 9000)}`
+    setStarting(true)
+    try {
+      const { data, error: rpcError } = await supabase.rpc('ensure_direct_member', {
+        p_pseudonym: pseudonym, p_country: 'BD', p_age_confirmed: true,
+      })
+      if (rpcError) throw rpcError
+      const verified = parseMember(data, { pseudonym, country: 'BD', unit_code: null, pool })
+      if (!verified) throw new Error('Could not create your anonymous Rover member. Please try again.')
+      if (verified.banned_at || verified.banned) { setMember(verified); setView('banned'); return }
+      const profile: SavedProfile = { id: verified.id, pseudonym: verified.pseudonym, country: verified.country, unit_code: verified.unit_code ?? 'DIRECT', pool }
+      try { localStorage.setItem(PROFILE_KEY, JSON.stringify(profile)) } catch { /* ignore */ }
+      setSavedProfile(profile); setMember(verified); setFriendMatch(null); setView('rover')
+    } catch (e) {
+      setError(errorMessage(e, 'Could not enter Rover chat. Please try again.'))
+    } finally { setStarting(false) }
   }
 
   function openFriendRoom(f: Friend) {
@@ -283,11 +291,11 @@ export default function App() {
                 <button type="button" className="inline-link"
                   onClick={(e) => { e.preventDefault(); setModal('safety') }}>
                   Safety &amp; Community Guidelines</button>
-                {' '}(pseudonyms only — never share personal details)</span>
+                {' '}(Rovers: I confirm I am 18–25; pseudonyms only — never share personal details)</span>
             </label>
-            <button type="button" className="primary big" disabled={!backendConnected || !safetyChecked}
-              onClick={startChatting}>
-              Start Chatting
+            <button type="button" className="primary big" disabled={!backendConnected || !safetyChecked || starting} aria-busy={starting}
+              onClick={() => void startChatting()}>
+              {starting ? 'Entering…' : 'Start Chatting'}
             </button>
             {!backendConnected && (
               <p className="muted small">Disabled until the backend is connected — see the notice above.</p>

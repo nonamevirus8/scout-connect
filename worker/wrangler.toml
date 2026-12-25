@@ -9,8 +9,8 @@ compatibility_date = "2025-01-01"
 # (e.g. "https://scout-connect.pages.dev"); the Worker echoes it only
 # when the request Origin matches. Empty = allow any origin (dev only).
 [vars]
-SUPABASE_URL = ""
-ALLOWED_ORIGIN = ""
+SUPABASE_URL = "https://uoslsgcjnagelyshhkaa.supabase.co"
+ALLOWED_ORIGIN = "https://scout-connect.pages.dev"
 
 # Secrets — set with `wrangler secret put <NAME>`, NEVER commit values:
 #   SUPABASE_SERVICE_ROLE_KEY   (bypasses RLS; Worker-only)
