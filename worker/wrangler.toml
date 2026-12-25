@@ -1,0 +1,25 @@
+# Scout Connect API Worker (evolved from rover-connect-api).
+# Deploy:  cd worker && npx wrangler deploy
+name = "scout-connect-api"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+
+# Non-secret vars. Set real values here or in the Cloudflare dashboard.
+# ALLOWED_ORIGIN must be the exact frontend origin in production
+# (e.g. "https://scout-connect.pages.dev"); the Worker echoes it only
+# when the request Origin matches. Empty = allow any origin (dev only).
+[vars]
+SUPABASE_URL = ""
+ALLOWED_ORIGIN = ""
+
+# Secrets — set with `wrangler secret put <NAME>`, NEVER commit values:
+#   SUPABASE_SERVICE_ROLE_KEY   (bypasses RLS; Worker-only)
+#   TURNSTILE_SECRET_KEY
+#   ADMIN_KEY                   (sent by admins as x-admin-key)
+
+[triggers]
+# Weekly unit-leaderboard refresh: Mondays 00:05 UTC
+crons = ["5 0 * * 1"]
+
+[observability]
+enabled = true

@@ -1,0 +1,661 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import Turnstile, { turnstileConfigured, verifyTurnstileToken } from './Turnstile'
+import { getDeviceToken } from '../lib/deviceToken'
+import {
+  API_URL, errorMessage, isBannedError, parseIcebreaker, parseMatch, supabase,
+  type MatchInfo, type Member, type Pool,
+} from '../lib/supabase'
+
+/* ------------------------------------------------------------------ */
+/* Report dialog — shared by Rover chat and Scout rooms.               */
+/* ------------------------------------------------------------------ */
+
+const REPORT_CATEGORIES = [
+  'Harassment or bullying',
+  'Sexual content or requests',
+  'Asking for personal contact details',
+  'Hate speech',
+  'Threats or safety concern',
+  'Spam or scam',
+  'Other',
+]
+
+export function ReportDialog({ pool, matchId, roomId, reportedPseudonym, onClose }: {
+  pool: Pool
+  matchId?: string
+  roomId?: string
+  reportedPseudonym?: string
+  onClose: () => void
+}) {
+  const [category, setCategory] = useState(REPORT_CATEGORIES[0])
+  const [note, setNote] = useState('')
+  const [token, setToken] = useState<string | null>(null)
+  const [widgetKey, setWidgetKey] = useState(0)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [done, setDone] = useState(false)
+
+  async function submit() {
+    setError(null)
+    if (!API_URL) { setError('Reporting server (VITE_API_URL Worker) is not configured yet, so this report cannot be sent. Please leave the chat and tell your leader.'); return }
+    if (!token) { setError('Please complete the bot check before sending the report.'); return }
+    setBusy(true)
+    try {
+      const r = await fetch(`${API_URL}/api/report`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-device-token': getDeviceToken() },
+        body: JSON.stringify({
+          pool,
+          match_id: matchId ?? null,
+          room_id: roomId ?? null,
+          reported_pseudonym: reportedPseudonym ?? null,
+          category,
+          note: note.trim() || null,
+          turnstile_token: token,
+          token,
+        }),
+      })
+      const data = (await r.json().catch(() => ({}))) as { error?: string }
+      if (!r.ok) {
+        if (r.status === 429) {
+          throw new Error(data.error ?? 'You have reached the report limit (10 reports per day). Please try again tomorrow — if someone is in danger, contact your leader or local emergency services now.')
+        }
+        throw new Error(data.error ?? `Report failed (HTTP ${r.status}). Please try again.`)
+      }
+      setDone(true)
+    } catch (e) {
+      setError(errorMessage(e, 'Report failed. Please check your connection and try again.'))
+      setToken(null)
+      setWidgetKey((k) => k + 1) // Turnstile tokens are single-use
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" role="presentation" onClick={onClose}>
+      <div className="modal" role="dialog" aria-modal="true" aria-labelledby="report-title"
+        onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head">
+          <h2 id="report-title">Report{reportedPseudonym ? ` ${reportedPseudonym}` : ''}</h2>
+          <button type="button" className="icon-btn" aria-label="Close report" onClick={onClose}>×</button>
+        </div>
+        {done ? (
+          <>
+            <p role="status">Thank you — your report was sent for admin review. Reports are
+              reviewed by a person; confirmed violations add a strike to the reported member.</p>
+            <button type="button" className="primary" onClick={onClose}>Done</button>
+          </>
+        ) : (
+          <>
+            <p className="muted">Chat messages are not stored, so tell us what happened.
+              You can send up to 10 reports per day.</p>
+            {error && <p className="notice error" role="alert">{error}</p>}
+            <label className="field">
+              <span>Category</span>
+              <select value={category} onChange={(e) => setCategory(e.target.value)}>
+                {REPORT_CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
+              </select>
+            </label>
+            <label className="field">
+              <span>What happened? (optional, no personal details)</span>
+              <textarea value={note} maxLength={1000} rows={4}
+                onChange={(e) => setNote(e.target.value)}
+                placeholder="Describe the behaviour, not who you are." />
+            </label>
+            <Turnstile key={widgetKey} onToken={setToken} />
+            <div className="row">
+              <button type="button" className="primary" disabled={busy || !token} onClick={() => void submit()}>
+                {busy ? 'Sending…' : 'Send report'}
+              </button>
+              <button type="button" className="ghost" onClick={onClose}>Cancel</button>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  )
+}
+
+/* ------------------------------------------------------------------ */
+/* Rover lobby + 1:1 chat (18–25 pool only).                           */
+/* ------------------------------------------------------------------ */
+
+const STANDBY_PROMPTS = [
+  'Standby prompt: think of your favourite campfire song to share.',
+  'Standby prompt: what is the best knot you know — and who taught you?',
+  'Standby prompt: picture your ideal campsite. What is on your left?',
+  'Standby prompt: one skill every Rover should learn before 25?',
+  'Standby prompt: best meal you have ever cooked outdoors?',
+  'Standby prompt: a service project you are proud of?',
+]
+
+const CHAT_SECONDS = 12 * 60
+const FRIEND_AFTER_SECONDS = 5 * 60
+
+interface Msg { id: string; mine: boolean; text: string; at: number }
+
+export default function RoverChat({ member, initialMatch, jamboree, theme, onToggleTheme, onBack, onBanned }: {
+  member: Member
+  initialMatch?: MatchInfo | null
+  jamboree?: { on: boolean; tag: string | null }
+  theme?: 'light' | 'dark'
+  onToggleTheme?: () => void
+  onBack: () => void
+  onBanned: () => void
+}) {
+  const [match, setMatch] = useState<MatchInfo | null>(initialMatch ?? null)
+  const [friended, setFriended] = useState(Boolean(initialMatch?.friended))
+  const [searching, setSearching] = useState(false)
+  const [searchSecs, setSearchSecs] = useState(0)
+  const [promptIdx, setPromptIdx] = useState(0)
+  const [countryOnly, setCountryOnly] = useState(false)
+  const [useEventFilter, setUseEventFilter] = useState(Boolean(jamboree?.on && jamboree?.tag))
+  const [eventTag, setEventTag] = useState(jamboree?.tag ?? '')
+  const [token, setToken] = useState<string | null>(null)
+  const [widgetKey, setWidgetKey] = useState(0)
+  const [error, setError] = useState<string | null>(null)
+  const [messages, setMessages] = useState<Msg[]>([])
+  const [draft, setDraft] = useState('')
+  const [typing, setTyping] = useState(false)
+  const [ended, setEnded] = useState<string | null>(null)
+  const [now, setNow] = useState(Date.now())
+  const [icebreaker, setIcebreaker] = useState<string | null>(null)
+  const [nickname, setNickname] = useState(member.pseudonym)
+  const [partnerNick, setPartnerNick] = useState<string | null>(null)
+  const [showNick, setShowNick] = useState(false)
+  const [showReport, setShowReport] = useState(false)
+  const [friendState, setFriendState] = useState<'none' | 'requested' | 'incoming' | 'friends'>(
+    initialMatch?.friended ? 'friends' : 'none',
+  )
+  const [blocked, setBlocked] = useState(false)
+  const [reactions, setReactions] = useState<Record<string, number>>({ like: 0, heart: 0, smile: 0 })
+  const chan = useRef<ReturnType<NonNullable<typeof supabase>['channel']> | null>(null)
+  const searchTimer = useRef<number | null>(null)
+  const credited = useRef(false)
+  const bottomRef = useRef<HTMLDivElement>(null)
+  const typingTimer = useRef<number | null>(null)
+
+  const elapsed = match ? Math.max(0, Math.floor((now - new Date(match.startedAt).getTime()) / 1000)) : 0
+  const remaining = Math.max(0, CHAT_SECONDS - elapsed)
+
+  const creditStreaks = useCallback((matchId: string) => {
+    if (credited.current || !supabase) return
+    credited.current = true
+    void supabase.rpc('credit_streaks', { p_match_id: matchId })
+  }, [])
+
+  /* ---- chat channel ---- */
+  useEffect(() => {
+    if (!match || !supabase) return
+    credited.current = false
+    setMessages([])
+    setReactions({ like: 0, heart: 0, smile: 0 })
+    setEnded(null)
+    setPartnerNick(null)
+    const ch = supabase.channel(`match:${match.matchId}`, { config: { broadcast: { self: false } } })
+    chan.current = ch
+    ch.on('broadcast', { event: 'msg' }, ({ payload }) => {
+      const p = payload as { id?: string; text?: string }
+      if (typeof p.text === 'string' && p.text) {
+        setMessages((m) => [...m, { id: p.id ?? crypto.randomUUID(), mine: false, text: p.text as string, at: Date.now() }])
+      }
+      setTyping(false)
+    })
+      .on('broadcast', { event: 'typing' }, () => {
+        setTyping(true)
+        if (typingTimer.current) window.clearTimeout(typingTimer.current)
+        typingTimer.current = window.setTimeout(() => setTyping(false), 2500)
+      })
+      .on('broadcast', { event: 'nickname' }, ({ payload }) => {
+        const nick = (payload as { nick?: string }).nick
+        if (typeof nick === 'string' && nick.trim()) setPartnerNick(nick.trim().slice(0, 24))
+      })
+      .on('broadcast', { event: 'friend' }, () => { void refreshFriend(match.matchId) })
+      .on('broadcast', { event: 'reaction' }, ({ payload }) => {
+        const kind = (payload as { kind?: string }).kind
+        if (kind && kind in reactions) {
+          setReactions((r) => ({ ...r, [kind]: (r[kind] ?? 0) + 1 }))
+        }
+      })
+      .on('broadcast', { event: 'ended' }, ({ payload }) => {
+        const reason = (payload as { reason?: string }).reason
+        setEnded(reason ?? 'Your partner ended the chat.')
+        creditStreaks(match.matchId)
+      })
+      .subscribe()
+    void supabase.rpc('daily_icebreaker', { p_pool: 'rover' }).then(({ data }) => {
+      setIcebreaker(parseIcebreaker(data))
+    })
+    void refreshFriend(match.matchId)
+    const poll = window.setInterval(() => { void refreshFriend(match.matchId) }, 5000)
+    return () => {
+      window.clearInterval(poll)
+      void supabase?.removeChannel(ch)
+      chan.current = null
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [match?.matchId])
+
+  async function refreshFriend(matchId: string) {
+    if (!supabase) return
+    const { data } = await supabase.rpc('match_partner', { p_match_id: matchId })
+    const info = parseMatch(data)
+    if (!info) return
+    if (info.friended) { setFriended(true); setFriendState('friends'); creditStreaks(matchId) }
+    else if (info.incomingFriendRequest) setFriendState((s) => (s === 'friends' ? s : 'incoming'))
+    if (info.status && /ended|closed/i.test(info.status)) {
+      setEnded((e) => e ?? 'This chat has ended.')
+    }
+  }
+
+  /* ---- timers ---- */
+  useEffect(() => {
+    if (!match || ended) return
+    const t = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(t)
+  }, [match, ended])
+
+  useEffect(() => {
+    if (!match || friended || ended || remaining > 0) return
+    setEnded('Your 12 minutes are up. Become friends during a chat to keep talking without a timer.')
+    creditStreaks(match.matchId)
+    void supabase?.rpc('end_match', { p_match_id: match.matchId })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [remaining, friended, ended, match?.matchId])
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+  }, [messages, typing])
+
+  /* ---- searching ---- */
+  const stopSearching = useCallback(async (leaveQueue: boolean) => {
+    if (searchTimer.current) { window.clearInterval(searchTimer.current); searchTimer.current = null }
+    setSearching(false)
+    if (leaveQueue && supabase) await supabase.rpc('leave_queue')
+  }, [])
+
+  useEffect(() => () => { void stopSearching(true) }, [stopSearching])
+
+  useEffect(() => {
+    if (!searching) return
+    const t = window.setInterval(() => setSearchSecs((s) => s + 1), 1000)
+    const rotate = window.setInterval(
+      () => setPromptIdx((i) => (i + 1) % STANDBY_PROMPTS.length), 4000)
+    return () => { window.clearInterval(t); window.clearInterval(rotate) }
+  }, [searching])
+
+  async function tryMatch(): Promise<boolean> {
+    if (!supabase) return false
+    // Contract is find_match(p_country_filter); p_event_tag is only sent when
+    // Jamboree event filtering is active (preserved Rover Connect feature).
+    const args: Record<string, unknown> = {
+      p_country_filter: countryOnly ? member.country : null,
+    }
+    if (jamboree?.on && useEventFilter) args.p_event_tag = eventTag.trim() || jamboree.tag
+    const { data, error: err } = await supabase.rpc('find_match', args)
+    if (err) {
+      if (isBannedError(err)) { onBanned(); return true }
+      throw err
+    }
+    const found = parseMatch(data)
+    if (!found) return false
+    // Enrich with partner details when find_match only returned an id.
+    let info = found
+    if (!found.partnerCountry) {
+      const { data: partner } = await supabase.rpc('match_partner', { p_match_id: found.matchId })
+      info = parseMatch(partner) ?? found
+    }
+    await stopSearching(false)
+    setFriended(Boolean(info.friended))
+    setFriendState(info.friended ? 'friends' : 'none')
+    setMatch(info)
+    setNow(Date.now())
+    return true
+  }
+
+  async function startSearch() {
+    setError(null)
+    if (!supabase) { setError('Backend is not connected yet, so matching is unavailable.'); return }
+    if (!token) { setError('Please complete the bot check before joining the queue.'); return }
+    try {
+      await verifyTurnstileToken(token)
+    } catch (e) {
+      setError(errorMessage(e))
+      setToken(null); setWidgetKey((k) => k + 1)
+      return
+    }
+    setToken(null); setWidgetKey((k) => k + 1)
+    setSearching(true)
+    setSearchSecs(0)
+    // Realtime: a match row appearing for us ends the wait immediately;
+    // polling find_match is the reliable path if realtime is filtered.
+    const ch = supabase.channel('my-matches')
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'matches' }, (payload) => {
+        const row = payload.new as { id?: string }
+        if (row.id) {
+          void supabase?.rpc('match_partner', { p_match_id: row.id }).then(async ({ data }) => {
+            const info = parseMatch(data)
+            if (info) {
+              await stopSearching(false)
+              setMatch(info); setNow(Date.now())
+              void supabase?.removeChannel(ch)
+            }
+          })
+        }
+      })
+      .subscribe()
+    try {
+      if (await tryMatch()) { void supabase.removeChannel(ch); return }
+    } catch (e) {
+      setError(errorMessage(e, 'Could not join the queue. Please try again.'))
+      await stopSearching(true)
+      void supabase.removeChannel(ch)
+      return
+    }
+    searchTimer.current = window.setInterval(() => {
+      void tryMatch().then((hit) => { if (hit) void supabase?.removeChannel(ch) })
+        .catch((e) => setError(errorMessage(e, 'Matching hiccup — still trying…')))
+    }, 3000)
+  }
+
+  /* ---- chat actions ---- */
+  function send() {
+    const text = draft.trim()
+    if (!text || !match || ended) return
+    const msg: Msg = { id: crypto.randomUUID(), mine: true, text: text.slice(0, 2000), at: Date.now() }
+    setMessages((m) => [...m, msg])
+    setDraft('')
+    void chan.current?.send({ type: 'broadcast', event: 'msg', payload: { id: msg.id, text: msg.text } })
+  }
+
+  async function endChat(reason: string, opts: { block?: boolean; next?: boolean } = {}) {
+    if (!match) return
+    void chan.current?.send({ type: 'broadcast', event: 'ended', payload: { reason } })
+    creditStreaks(match.matchId)
+    await supabase?.rpc('end_match', { p_match_id: match.matchId })
+    if (opts.block) setBlocked(true)
+    if (opts.next) { setMatch(null); setEnded(null); setFriendState('none'); setFriended(false) }
+    else setEnded(reason)
+  }
+
+  async function requestFriend() {
+    if (!match || !supabase) return
+    setError(null)
+    const { data, error: err } = await supabase.rpc('request_friend', { p_match_id: match.matchId })
+    if (err) { setError(errorMessage(err, 'Friend request failed. Please try again.')); return }
+    const info = parseMatch(data)
+    if (info?.friended) { setFriended(true); setFriendState('friends'); creditStreaks(match.matchId) }
+    else setFriendState('requested')
+    void chan.current?.send({ type: 'broadcast', event: 'friend', payload: {} })
+  }
+
+  async function respondFriend(accept: boolean) {
+    if (!match || !supabase) return
+    setError(null)
+    const { data, error: err } = await supabase.rpc('respond_friend', {
+      p_match_id: match.matchId, p_accept: accept,
+    })
+    if (err) { setError(errorMessage(err, 'Could not answer the friend request.')); return }
+    const info = parseMatch(data)
+    if (accept && (info?.friended ?? true)) {
+      setFriended(true); setFriendState('friends'); creditStreaks(match.matchId)
+    } else {
+      setFriendState('none')
+    }
+    void chan.current?.send({ type: 'broadcast', event: 'friend', payload: {} })
+  }
+
+  function saveNickname() {
+    const nick = nickname.trim().slice(0, 24)
+    if (!nick) return
+    setNickname(nick)
+    setShowNick(false)
+    void chan.current?.send({ type: 'broadcast', event: 'nickname', payload: { nick } })
+  }
+
+  /* ---- render: lobby ---- */
+  if (!match) {
+    return (
+      <section className="card" aria-labelledby="rover-lobby-title">
+        <div className="chat-topbar">
+          <button type="button" className="ghost small" onClick={onBack}>← Back</button>
+          {onToggleTheme && (
+            <button type="button" className="theme-pill" aria-pressed={theme === 'dark'}
+              onClick={onToggleTheme}>{theme === 'dark' ? 'Light mode' : 'Dark mode'}</button>
+          )}
+        </div>
+        <h2 id="rover-lobby-title">Rover lobby</h2>
+        <p className="muted">You are in the <strong>Rover pool (18–25)</strong> as{' '}
+          <strong>{member.pseudonym}</strong> ({member.country}). You are only ever matched
+          with another Rover in your own age group — never with the Scout pool.</p>
+        {jamboree?.on && (
+          <p className="jamboree-banner" role="status">🎉 Jamboree Mode is on
+            {jamboree.tag ? ` — event: ${jamboree.tag}` : ''}. Connect with Rovers at the event!</p>
+        )}
+        {error && <p className="notice error" role="alert">{error}</p>}
+        {blocked && <p className="notice" role="status">That member was blocked on this device and the chat ended. You can also report them from a chat if needed.</p>}
+
+        <fieldset className="field">
+          <legend>Match me with</legend>
+          <div className="pill-row" role="group" aria-label="Country filter">
+            <button type="button" className={countryOnly ? 'pill active' : 'pill'}
+              aria-pressed={countryOnly} disabled={searching}
+              onClick={() => setCountryOnly(true)}>My country ({member.country})</button>
+            <button type="button" className={!countryOnly ? 'pill active' : 'pill'}
+              aria-pressed={!countryOnly} disabled={searching}
+              onClick={() => setCountryOnly(false)}>Anywhere in the world</button>
+          </div>
+        </fieldset>
+
+        {jamboree?.on && (
+          <>
+            <label className="check">
+              <input type="checkbox" checked={useEventFilter} disabled={searching}
+                onChange={(e) => setUseEventFilter(e.target.checked)} />
+              <span>Only connect with Rovers at this event</span>
+            </label>
+            {useEventFilter && (
+              <label className="field">
+                <span>Event tag</span>
+                <input value={eventTag} maxLength={64} disabled={searching}
+                  placeholder={jamboree.tag ?? 'e.g. JAMBOREE-2026'}
+                  onChange={(e) => setEventTag(e.target.value)} />
+              </label>
+            )}
+          </>
+        )}
+
+        {searching ? (
+          <div aria-live="polite">
+            <p className="searching"><span className="spinner" aria-hidden="true" />
+              Looking for a Rover{countryOnly ? ` in ${member.country}` : ' anywhere'}… ({searchSecs}s)</p>
+            <p className="standby">{STANDBY_PROMPTS[promptIdx]}</p>
+            <p className="muted small">These are scripted standby prompts shown while you wait —
+              no external AI is chatting with you, and no fake partner is being simulated.</p>
+            {searchSecs >= 30 && (
+              <p className="notice" role="status">
+                No match yet after 30 seconds — the queue may be quiet right now.
+                Keep waiting{countryOnly ? ', or cancel and try “Anywhere in the world”' : ''},
+                or come back at a busier time. We will not invent a partner for you.
+              </p>
+            )}
+            <button type="button" className="ghost" onClick={() => void stopSearching(true)}>
+              Cancel search
+            </button>
+          </div>
+        ) : (
+          <>
+            <Turnstile key={widgetKey} onToken={setToken} />
+            <button type="button" className="primary big" disabled={!token || !turnstileConfigured}
+              onClick={() => void startSearch()}>
+              Find a Rover
+            </button>
+            <p className="muted small">Chats last 12 minutes. After 5 minutes you can send a
+              friend request; mutual friends can reopen the chat any time from your Friends list.</p>
+          </>
+        )}
+      </section>
+    )
+  }
+
+  /* ---- render: chat ---- */
+  const partnerLabel = partnerNick ?? match.partnerPseudonym
+  const mins = Math.floor(remaining / 60)
+  const secs = String(remaining % 60).padStart(2, '0')
+
+  return (
+    <section className="chat-shell" aria-labelledby="rover-chat-title">
+      <div className="chat-topbar">
+        <p className="connected-line">
+          <span className="online-dot" aria-hidden="true" />
+          <strong id="rover-chat-title">{partnerLabel}</strong>
+          <span className="muted">· {ended ? 'Disconnected' : 'Connected'}
+            {match.partnerCountry ? ` · ${match.partnerCountry}` : ''} · Rover pool</span>
+        </p>
+        <div className="row tight">
+          <p className="timer" aria-label={friended ? 'Friends chat, no timer' : `${mins} minutes ${secs} seconds left`}>
+            {friended ? '★ Friends' : `${mins}:${secs}`}
+          </p>
+          {onToggleTheme && (
+            <button type="button" className="theme-pill" aria-pressed={theme === 'dark'}
+              onClick={onToggleTheme}>{theme === 'dark' ? 'Light mode' : 'Dark mode'}</button>
+          )}
+        </div>
+      </div>
+
+      {icebreaker && !ended && (
+        <p className="icebreaker-pill">Icebreaker: {icebreaker}</p>
+      )}
+      {error && <p className="notice error" role="alert">{error}</p>}
+      <div className="row tight">
+        <button type="button" className="ghost small" onClick={() => setShowNick((v) => !v)}>
+          Nickname: {nickname}
+        </button>
+      </div>
+
+      {showNick && (
+        <form className="row" onSubmit={(e) => { e.preventDefault(); saveNickname() }}>
+          <label className="field grow">
+            <span>Nickname for this chat (not your real name)</span>
+            <input value={nickname} maxLength={24} autoComplete="off"
+              onChange={(e) => setNickname(e.target.value)} />
+          </label>
+          <button type="submit" className="primary">Set</button>
+        </form>
+      )}
+
+      {!friended && !ended && elapsed < FRIEND_AFTER_SECONDS && (
+        <p className="muted small">Friend requests unlock after 5 minutes of chatting
+          ({Math.ceil((FRIEND_AFTER_SECONDS - elapsed) / 60)} min to go).</p>
+      )}
+      {!friended && !ended && elapsed >= FRIEND_AFTER_SECONDS && friendState === 'none' && (
+        <button type="button" className="primary" onClick={() => void requestFriend()}>
+          ★ Request to become friends
+        </button>
+      )}
+      {friendState === 'requested' && !friended && (
+        <p className="notice" role="status">Friend request sent. If they accept, the timer stops
+          and this chat stays in your Friends list.</p>
+      )}
+      {friendState === 'incoming' && !friended && !ended && (
+        <div className="notice" role="alert">
+          <p>{partnerLabel} wants to become friends. Accepting stops the 12-minute timer and
+            lets you reopen this chat later from your Friends list.</p>
+          <div className="row">
+            <button type="button" className="primary" onClick={() => void respondFriend(true)}>Accept</button>
+            <button type="button" className="ghost" onClick={() => void respondFriend(false)}>Decline</button>
+          </div>
+        </div>
+      )}
+      {friended && (
+        <p className="notice success" role="status">★ You are friends. The timer is cancelled —
+          reopen this chat any time from your Friends list on the home page.</p>
+      )}
+
+      <div className="messages" aria-live="polite" aria-label="Chat messages">
+        {messages.length === 0 && !ended && (
+          <p className="muted">Say hello! Messages travel directly between your browsers and
+            are never stored. Never share your real name, address, school or contact details.</p>
+        )}
+        {messages.map((m) => (
+          <div key={m.id} className={m.mine ? 'msg-row mine' : 'msg-row theirs'}>
+            <div className={m.mine ? 'bubble mine' : 'bubble theirs'}>
+              <span className="sr-only">{m.mine ? nickname : partnerLabel}: </span>
+              <span>{m.text}</span>
+            </div>
+            <time className="msg-time" dateTime={new Date(m.at).toISOString()}>
+              {new Date(m.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
+            </time>
+          </div>
+        ))}
+        {typing && <p className="muted small">{partnerLabel} is typing…</p>}
+        <div ref={bottomRef} />
+      </div>
+
+      {!ended && (
+          <div className="reactions" role="group" aria-label="Send a reaction">
+            {([['like', '👍', 'Like'], ['heart', '♡', 'Heart'], ['smile', '☺', 'Smile']] as const)
+              .map(([kind, glyph, label]) => (
+                <button key={kind} type="button" className="reaction-btn"
+                  aria-label={`Send ${label} reaction`}
+                  onClick={() => {
+                    setReactions((r) => ({ ...r, [kind]: (r[kind] ?? 0) + 1 }))
+                    void chan.current?.send({ type: 'broadcast', event: 'reaction', payload: { kind } })
+                  }}>
+                  <span aria-hidden="true">{glyph}</span> {reactions[kind] ?? 0}
+                </button>
+              ))}
+          </div>
+      )}
+
+      {ended ? (
+        <div>
+          <p className="notice" role="status">{ended}</p>
+          <div className="row">
+            <button type="button" className="primary"
+              onClick={() => { setMatch(null); setEnded(null); setFriendState('none'); setFriended(false) }}>
+              Find another Rover
+            </button>
+            <button type="button" className="ghost" onClick={onBack}>Home</button>
+            <button type="button" className="ghost" onClick={() => setShowReport(true)}>Report</button>
+          </div>
+        </div>
+      ) : (
+        <form className="composer" onSubmit={(e) => { e.preventDefault(); send() }}>
+          <label className="sr-only" htmlFor="rover-msg">Message</label>
+          <input id="rover-msg" value={draft} maxLength={2000} autoComplete="off"
+            placeholder="Type a message..." onChange={(e) => {
+              setDraft(e.target.value)
+              void chan.current?.send({ type: 'broadcast', event: 'typing', payload: {} })
+            }} />
+          <button type="submit" className="primary" disabled={!draft.trim()}>Send</button>
+        </form>
+      )}
+
+      {!ended && (
+          <div className="chat-actions" role="toolbar" aria-label="Chat actions">
+            <button type="button"
+              onClick={() => void endChat('Your partner moved on to the next chat.', { next: true })}>
+              Next Stranger
+            </button>
+            <button type="button" onClick={() => void endChat('You ended the chat.')}>
+              End Chat
+            </button>
+            <button type="button" className="action-danger" onClick={() => setShowReport(true)}>
+              Report
+            </button>
+            <button type="button" className="action-danger"
+              onClick={() => void endChat('Your partner blocked this chat and left.', { block: true, next: true })}>
+              Block
+            </button>
+          </div>
+      )}
+
+      {showReport && (
+        <ReportDialog pool="rover" matchId={match.matchId} reportedPseudonym={match.partnerPseudonym}
+          onClose={() => setShowReport(false)} />
+      )}
+    </section>
+  )
+}

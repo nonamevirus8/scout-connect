@@ -1,0 +1,236 @@
+import { useState } from 'react'
+import { API_URL, errorMessage, type Pool } from '../lib/supabase'
+
+/* /admin — separate route, never linked from the public UI.
+ * The admin key is typed by the admin and kept in memory only;
+ * it is never bundled into the frontend build. */
+
+interface Report {
+  report_id: string
+  pool?: string | null
+  match_id?: string | null
+  room_id?: string | null
+  category: string
+  note: string | null
+  created_at: string
+  reported_id: string
+  reported_pseudonym: string
+  reported_country?: string | null
+  reported_strikes?: number | null
+  reported_banned_at?: string | null
+}
+interface Daily { day: string; pool?: string | null; category?: string | null; total: number }
+interface RoomAlert {
+  room_id: string
+  title?: string | null
+  pool?: string | null
+  member_count?: number | null
+  created_at?: string | null
+}
+
+export default function Admin() {
+  const [key, setKey] = useState('')
+  const [poolFilter, setPoolFilter] = useState<'all' | Pool>('all')
+  const [reports, setReports] = useState<Report[]>([])
+  const [daily, setDaily] = useState<Daily[]>([])
+  const [rooms, setRooms] = useState<RoomAlert[]>([])
+  const [error, setError] = useState<string | null>(null)
+  const [note, setNote] = useState<string | null>(null)
+  const [loaded, setLoaded] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [jamboreeOn, setJamboreeOn] = useState(false)
+  const [eventTag, setEventTag] = useState('')
+
+  async function call(path: string, body?: unknown): Promise<Record<string, unknown>> {
+    if (!API_URL) throw new Error('VITE_API_URL (Worker) is not configured yet.')
+    const r = await fetch(`${API_URL}${path}`, {
+      method: body ? 'POST' : 'GET',
+      headers: { 'content-type': 'application/json', 'x-admin-key': key },
+      body: body ? JSON.stringify(body) : undefined,
+    })
+    const data = (await r.json().catch(() => ({}))) as { error?: string }
+    if (!r.ok) throw new Error(data.error ?? `Admin request failed (HTTP ${r.status}).`)
+    return data as Record<string, unknown>
+  }
+
+  async function load(filter: 'all' | Pool = poolFilter) {
+    setError(null); setNote(null); setBusy(true)
+    try {
+      const qs = filter === 'all' ? '' : `?pool=${filter}`
+      const d = await call(`/api/admin/reports${qs}`)
+      setReports((d.reports as Report[]) ?? [])
+      let dailyRows = (d.daily as Daily[]) ?? []
+      let roomRows = ((d.rooms_without_moderator ?? d.rooms) as RoomAlert[]) ?? []
+      // Daily counts / unmoderated-room alerts may live on their own endpoints;
+      // tolerate either shape without failing the whole dashboard.
+      if (dailyRows.length === 0) {
+        try {
+          const dd = await call('/api/admin/daily')
+          dailyRows = ((dd.daily ?? dd.counts) as Daily[]) ?? []
+        } catch { /* counts simply stay empty */ }
+      }
+      if (roomRows.length === 0) {
+        try {
+          const rr = await call('/api/admin/rooms')
+          roomRows = ((rr.rooms_without_moderator ?? rr.rooms) as RoomAlert[]) ?? []
+        } catch { /* alert list simply stays empty */ }
+      }
+      setDaily(dailyRows)
+      setRooms(roomRows)
+      try {
+        const c = await call('/api/admin/config')
+        setJamboreeOn(Boolean(c.jamboree_mode))
+        setEventTag(typeof c.event_tag === 'string' ? c.event_tag : '')
+      } catch { /* Jamboree config simply stays as-is */ }
+      setLoaded(true)
+    } catch (e) {
+      setError(errorMessage(e, 'Could not load reports. Check the admin key and Worker.'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function act(path: string, reportId: string, label: string) {
+    setError(null); setNote(null); setBusy(true)
+    try {
+      await call(path, { report_id: reportId })
+      setNote(label)
+      await load()
+    } catch (e) {
+      setError(errorMessage(e, 'Action failed.'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function saveConfig() {
+    setError(null); setNote(null); setBusy(true)
+    try {
+      const c = await call('/api/admin/config', {
+        jamboree_mode: jamboreeOn, event_tag: eventTag.trim() || null,
+      })
+      setJamboreeOn(Boolean(c.jamboree_mode))
+      setNote(c.jamboree_mode ? 'Jamboree Mode is ON — banner + event filter are live.' : 'Jamboree Mode is off.')
+    } catch (e) {
+      setError(errorMessage(e, 'Could not save Jamboree config.'))
+    } finally { setBusy(false) }
+  }
+
+  const shown = poolFilter === 'all' ? reports : reports.filter((r) => !r.pool || r.pool === poolFilter)
+
+  return (
+    <main className="page">
+      <section className="card admin" aria-labelledby="admin-title">
+        <h1 id="admin-title">Scout Connect Admin</h1>
+        <p className="tagline">Report review — admin only. The admin key is never stored in this page.</p>
+        {!API_URL && (
+          <p className="notice error" role="alert">
+            Backend Worker is not configured yet (VITE_API_URL), so admin actions are unavailable.
+          </p>
+        )}
+        {error && <p className="notice error" role="alert">{error}</p>}
+        {note && <p className="notice success" role="status">{note}</p>}
+        <form onSubmit={(e) => { e.preventDefault(); void load() }}>
+          <label className="field">
+            <span>Admin key</span>
+            <input type="password" value={key} autoComplete="off"
+              onChange={(e) => setKey(e.target.value)} />
+          </label>
+          <button type="submit" className="primary" disabled={!key || busy || !API_URL}>
+            {busy ? 'Loading…' : 'Load reports'}
+          </button>
+        </form>
+
+        {loaded && (
+          <>
+            <h2>Jamboree Mode (event mode)</h2>
+            <label className="check">
+              <input type="checkbox" checked={jamboreeOn}
+                onChange={(e) => setJamboreeOn(e.target.checked)} />
+              <span>Show the Jamboree banner and Rover event filter</span>
+            </label>
+            <label className="field">
+              <span>Event tag</span>
+              <input value={eventTag} maxLength={64} placeholder="e.g. JAMBOREE-2026"
+                onChange={(e) => setEventTag(e.target.value)} />
+            </label>
+            <button type="button" className="primary" disabled={busy} onClick={() => void saveConfig()}>
+              Save event mode
+            </button>
+
+            <h2>Rooms without a moderator ({rooms.length})</h2>
+            {rooms.length === 0 ? (
+              <p className="muted">No unmoderated rooms right now. ✓</p>
+            ) : (
+              <ul className="alert-list">
+                {rooms.map((r) => (
+                  <li key={r.room_id} role="alert">
+                    ⚠ Room <strong>{r.title ?? r.room_id}</strong>
+                    {r.pool ? ` · ${r.pool} pool` : ''}
+                    {typeof r.member_count === 'number' ? ` · ${r.member_count} members` : ''}
+                    {r.created_at ? ` · opened ${new Date(r.created_at).toLocaleString()}` : ''}
+                    {' '}— no moderator present. Join or close it now.
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            <h2>Reports per day</h2>
+            {daily.length === 0 ? (
+              <p className="muted">No daily counts returned.</p>
+            ) : (
+              <ul className="daily">
+                {daily.map((d, i) => (
+                  <li key={`${d.day}-${d.pool ?? ''}-${d.category ?? ''}-${i}`}>
+                    {d.day}{d.pool ? ` · ${d.pool}` : ''}{d.category ? ` · ${d.category}` : ''}:{' '}
+                    <strong>{d.total}</strong>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            <h2>Unresolved reports ({shown.length})</h2>
+            <div className="pill-row" role="group" aria-label="Filter reports by pool">
+              {(['all', 'scout', 'rover'] as const).map((p) => (
+                <button key={p} type="button" aria-pressed={poolFilter === p}
+                  className={poolFilter === p ? 'pill active' : 'pill'}
+                  onClick={() => { setPoolFilter(p); void load(p) }}>
+                  {p === 'all' ? 'All pools' : p === 'scout' ? 'Scout pool' : 'Rover pool'}
+                </button>
+              ))}
+            </div>
+            {shown.length === 0 && <p className="muted">All clear — no unresolved reports in this view.</p>}
+            {shown.map((r) => (
+              <article key={r.report_id} className="report-card">
+                <p>
+                  <strong>{r.category}</strong> · {new Date(r.created_at).toLocaleString()}
+                  {r.pool ? ` · ${r.pool} pool` : ''}
+                </p>
+                <p className="muted">
+                  {r.match_id ? <>Chat {r.match_id}<br /></> : null}
+                  {r.room_id ? <>Room {r.room_id}<br /></> : null}
+                  Reported: {r.reported_pseudonym}
+                  {r.reported_country ? ` (${r.reported_country})` : ''}
+                  {typeof r.reported_strikes === 'number' ? <> · strikes: <strong>{r.reported_strikes}/3</strong></> : null}
+                  {r.reported_banned_at ? ' · BANNED' : ''}
+                  <br />Member {r.reported_id}
+                </p>
+                {r.note && <p>“{r.note}”</p>}
+                <div className="row">
+                  <button type="button" className="primary" disabled={busy}
+                    onClick={() => void act('/api/admin/strike', r.report_id, 'Strike added and report resolved.')}>
+                    Add strike + resolve
+                  </button>
+                  <button type="button" className="ghost" disabled={busy}
+                    onClick={() => void act('/api/admin/resolve', r.report_id, 'Report resolved without a strike.')}>
+                    Mark resolved
+                  </button>
+                </div>
+              </article>
+            ))}
+          </>
+        )}
+      </section>
+    </main>
+  )
+}
