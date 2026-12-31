@@ -6,6 +6,7 @@ declare global {
     turnstile?: {
       render: (el: HTMLElement, opts: Record<string, unknown>) => string
       reset: (id?: string) => void
+      remove?: (id?: string) => void
     }
   }
 }
@@ -23,21 +24,34 @@ export default function Turnstile({ onToken }: { onToken: (t: string | null) => 
   useEffect(() => {
     if (!SITE_KEY || !ref.current) { cb.current(null); return }
     let cancelled = false
+    let widgetId: string | undefined
+    let retryTimer: number | undefined
     const render = () => {
       if (cancelled || !ref.current || !window.turnstile) return
       ref.current.innerHTML = ''
-      window.turnstile.render(ref.current, {
+      widgetId = window.turnstile.render(ref.current, {
         sitekey: SITE_KEY,
         callback: (t: string) => cb.current(t),
-        'expired-callback': () => cb.current(null),
-        'error-callback': () => cb.current(null),
+        'expired-callback': () => { cb.current(null); if (widgetId) window.turnstile?.reset(widgetId) },
+        'timeout-callback': () => { cb.current(null); if (widgetId) window.turnstile?.reset(widgetId) },
+        // A transient challenge error must not leave the widget stuck on
+        // "Verifying…" forever: reset it so a fresh token is issued.
+        'error-callback': () => {
+          cb.current(null)
+          retryTimer = window.setTimeout(() => { if (!cancelled && widgetId) window.turnstile?.reset(widgetId) }, 1500)
+        },
       })
     }
-    if (window.turnstile) { render(); return () => { cancelled = true } }
+    const cleanup = () => {
+      cancelled = true
+      if (retryTimer) window.clearTimeout(retryTimer)
+      if (widgetId) { try { window.turnstile?.remove?.(widgetId) } catch { /* ignore */ } }
+    }
+    if (window.turnstile) { render(); return cleanup }
     const existing = document.querySelector<HTMLScriptElement>('script[data-turnstile]')
     if (existing) {
       existing.addEventListener('load', render)
-      return () => { cancelled = true; existing.removeEventListener('load', render) }
+      return () => { cleanup(); existing.removeEventListener('load', render) }
     }
     const s = document.createElement('script')
     s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
@@ -46,7 +60,7 @@ export default function Turnstile({ onToken }: { onToken: (t: string | null) => 
     s.onload = render
     s.onerror = () => cb.current(null)
     document.head.appendChild(s)
-    return () => { cancelled = true }
+    return cleanup
   }, [])
 
   if (!SITE_KEY) {

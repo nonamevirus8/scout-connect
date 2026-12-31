@@ -8,11 +8,11 @@ import {
   type Member, type ScoutRoomInfo,
 } from '../lib/supabase'
 
-/* Scout Circle: ONE roster leader supervises a group adda of 5-10
+/* Legacy supervised room: a moderator supervises a group adda
  * stranger Scouts. No 1:1 chat, no friend request, no DM UI here.
  * Report (bad comment / rules break) -> reported member ON HOLD:
- * composer disabled + their new messages dropped, until the roster
- * leader (moderator) releases after review or an admin resolves the
+ * composer disabled + their new messages dropped, until the
+ * moderator releases after review or an admin resolves the
  * report. Staging broadcast enforces this in-room immediately; the
  * migration in supabase/migrations/20261230_scout_circle_hold.sql is
  * the server-side enforcement (hold columns + report trigger +
@@ -67,7 +67,7 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
       setToken(null); setWidgetKey((k) => k + 1)
       const { data, error: err } = isModerator
         ? await supabase.rpc('moderator_open_room', {
-            p_title: 'Icebreaker Room', p_unit_code: member.unit_code ?? null,
+            p_title: 'Icebreaker Room',
           })
         : await supabase.rpc('join_scout_room')
       if (err) {
@@ -200,13 +200,12 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
   }
 
   const scoutCount = participants.length > 0
-    ? participants.filter((p) => !/moderator|leader/i.test(p.role)).length
+    ? participants.filter((p) => !/moderator/i.test(p.role)).length
     : (room?.memberCount ?? 0)
   const groupForming = scoutCount < SCOUT_GROUP_MIN
   const groupFull = scoutCount >= SCOUT_GROUP_MAX
   const iAmHeld = SCOUT_REPORT_HOLD_ENABLED && held.has(myKey.current)
-  // Adda chat opens at 5 stranger Scouts; the roster leader may always
-  // guide the group. Hold blocks everyone, leader included.
+  // Adda chat opens at 5 stranger Scouts. Hold blocks everyone.
   const canSend = moderatorHere && room?.active !== false && !iAmHeld
     && (isModerator || !groupForming)
 
@@ -269,13 +268,13 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
         {isModerator ? (
           <p className="muted">You are a flagged adult <strong>moderator</strong> ({member.pseudonym}).
             Opening a room starts your server heartbeat; Scouts can only join while it stays
-            fresh. You are the one roster leader for a group adda of {SCOUT_GROUP_MIN}–{SCOUT_GROUP_MAX}
+            fresh. You moderate a group adda of {SCOUT_GROUP_MIN}–{SCOUT_GROUP_MAX}
             stranger Scouts. Keep this tab open, supervise the group, review any report
             hold, and close the room when you leave. No private messages exist in Scout rooms.</p>
         ) : (
         <p className="muted">You are in the <strong>Scout pool</strong> as{' '}
           <strong>{member.pseudonym}</strong> ({member.country}). Scout Circle is a
-          <strong> group adda</strong>: one roster leader supervises {SCOUT_GROUP_MIN}–{SCOUT_GROUP_MAX}
+          <strong> group adda</strong>: a moderator supervises {SCOUT_GROUP_MIN}–{SCOUT_GROUP_MAX}
           stranger Scouts — no 1:1 chat, no friend requests, no private messages, and
           never matched with the Rover (18–25) pool. A bad comment or rules break can
           be reported; the reported member goes <strong>on hold</strong> and cannot chat
@@ -284,8 +283,8 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
         {error && <p className="notice error" role="alert">{error}</p>}
         {noRoom && (
           <p className="notice" role="alert">
-            No group adda is open right now. Groups only open when the roster leader
-            is present, so please check back later or ask your leader when the next
+            No group adda is open right now. Groups only open when a moderator
+            is present, so please check back later or ask when the next
             session is. We will not put you in an unmoderated room.
           </p>
         )}
@@ -316,7 +315,7 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
           <h2 id="scout-room-title">{room.title ?? 'Icebreaker Room'}</h2>
           <p className="muted small">
             Scout Circle · group adda · {scoutCount}/{SCOUT_GROUP_MAX} stranger Scouts
-            {' '}· 1 roster leader{groupFull ? ' · group full' : ''}
+            {groupFull ? ' · group full' : ''}
           </p>
         </div>
         <div className="row tight">
@@ -337,18 +336,18 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
       ) : (
         <p className="notice error" role="alert">Room paused — moderator presence is not
           confirmed by the server right now, so sending is disabled. Do not share anything
-          personal — leave and tell your leader or guardian if anything feels wrong.</p>
+          personal — leave and tell a guardian if anything feels wrong.</p>
       )}
 
 {iAmHeld && (
         <p className="notice error" role="alert">⏸ You are <strong>on hold</strong> after a
-          report. You cannot chat until the roster leader / moderator or an admin reviews
+          report. You cannot chat until a moderator or an admin reviews
           it. Please wait quietly — leaving and rejoining does not remove the hold.</p>
       )}
       {!isModerator && groupForming && !iAmHeld && (
         <p className="notice" role="status">Group forming — {scoutCount}/{SCOUT_GROUP_MIN}
           stranger Scouts here. Adda chat opens when {SCOUT_GROUP_MIN} Scouts have joined
-          (group size {SCOUT_GROUP_MIN}–{SCOUT_GROUP_MAX}, one roster leader supervising).</p>
+          (group size {SCOUT_GROUP_MIN}–{SCOUT_GROUP_MAX}, moderator supervising).</p>
       )}
       {icebreaker && <p className="icebreaker-pill">Icebreaker: {icebreaker}</p>}
       <p className="notice" role="status">AI safety status: {AI_MODERATION_ENABLED ? 'rules + Workers AI llama-guard check messages before sending' : 'not integrated yet — human admin review only, no fake AI'}.</p>
@@ -377,7 +376,7 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
                 <span>
                   <strong>{p.pseudonym}</strong>
                   {p.country ? ` · ${p.country}` : ''}
-                  {/moderator|leader/i.test(p.role) ? ' · 🛡 Moderator' : ''}
+                  {/moderator/i.test(p.role) ? ' · 🛡 Moderator' : ''}
                   {isMe ? ' · you' : ''}{isBlocked ? ' · blocked (hidden for you)' : ''}
                   {held.has(p.key) ? ' · ⏸ on hold (cannot chat, under review)' : ''}
                 </span>
@@ -401,7 +400,7 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
       )}
       <p className="muted small">Blocking hides that person’s messages on your device only.
         Reporting a bad comment / rules break puts that member <strong>on hold</strong> —
-        they cannot chat until the roster leader / moderator or an admin reviews it.</p>
+        they cannot chat until a moderator or an admin reviews it.</p>
 
       <div className="messages" aria-live="polite" aria-label="Room messages">
         {visible.length === 0 && (
@@ -427,7 +426,7 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
         <label className="sr-only" htmlFor="scout-msg">Message to the room</label>
         <input id="scout-msg" value={draft} maxLength={2000} autoComplete="off"
           placeholder={iAmHeld ? 'On hold — waiting for moderator/admin review'
-            : !moderatorHere ? 'Paused — waiting for roster leader'
+            : !moderatorHere ? 'Paused — waiting for moderator'
             : groupForming && !isModerator ? `Waiting for ${SCOUT_GROUP_MIN} Scouts to start adda…`
             : 'Type a message...'}
           disabled={!canSend}

@@ -92,3 +92,102 @@ PARTIAL/BLOCKED:
 - GitHub push: git credential absent; snapshot push via connector attempted
   separately (see final report).
 Production: unchanged, not deployed. Youth gate: false.
+
+## Addendum 2026-12-31 — Matching fix (Turnstile) + GitHub push
+Percent: ~88%.
+CAUSE: staging build had no VITE_TURNSTILE_SITE_KEY, so the bot-check
+widget never rendered, token stayed null, and startSearch always stopped
+at "Please complete the bot check" — queue/matching never started on phone.
+Backend find_match itself was healthy (two-session test PASS).
+FIX: created "Scout Connect Staging" Turnstile widget (domains
+scout-connect.pages.dev, scout-connect-2-0-phase-1.scout-connect.pages.dev,
+localhost); secret set directly on staging Worker (health:
+turnstile_secret true, value never in chat/git). Rebuilt staging with
+site key + staging API + public Supabase config; deployed preview.
+Staging: https://scout-connect-2-0-phase-1.scout-connect.pages.dev
+(branch alias, in widget domains) / https://a849b82f.scout-connect.pages.dev
+Verified 200 text/html, site key in bundle, two-session
+ensure_direct_member -> find_match pair -> broadcast received -> end ok.
+GitHub: branch scout-connect-2.0-phase-1 pushed via connector snapshot
+(43 text files, commit 9c792a2; 18 screenshot PNGs omitted, binary).
+BLOCKED: separate staging Supabase (no connector; owner dashboard/browser),
+migrations file-only, anonymous sign-ins disabled (422 verified),
+Worker SUPABASE_SERVICE_ROLE_KEY/ADMIN_KEY secrets (owner dashboard),
+private realtime live test, safeguarding gate false, Circle model undecided.
+Production unchanged.
+
+## Addendum 2026-12-31 — Circle ON, group only, logo, simple entry/chat
+Percent: ~92%.
+Owner decisions: exactly-5 AI Circle ON (no roster leader); ONLY group
+stays, 1:1 Strangers removed from UI/home/nav/entry (backend dormant,
+RoverChat no longer bundled; /rover + /scout-strangers open Circle entry).
+Live staging Circle: separate Worker scout-circle-staging (Durable
+Object atomic queue/group, AI llama-guard warn/block/hold, report-hold,
+replacement majority consent configurable, Turnstile once-a-day).
+5-session live test PASS: queue 1-4 waiting, 5th forms group of 5,
+message AI ok + seen, contact-sharing warn, report hold, leave ->
+departed, 3 yes votes -> replacement pending, 6th joins back to 5,
+cleanup leave all. Test bypass key removed after test and verified
+rejected (quick check required).
+Entry: Before you start rules, Worldwide/Only Bangladesh toggle,
+optional interests, guardian+guidelines, One quick check once a day.
+Chat: three-dot menu (home/save-local/report-block member/leave),
+Group ID+date, say-hi line, member-left line, Chat over card
+Home/New group/Save. No fake online count, no ad.
+Logo: owner PDF rendered sandboxed; it is Scout Connect's own scarf
+mark (tagline not used, group-only now); app-icon crop -> header +
+favicon public/logo.png.
+Staging: https://scout-connect-2-0-phase-1.scout-connect.pages.dev
+(deployment https://a5f6a2eb.scout-connect.pages.dev, preview).
+Supabase migration 20261231_circle_on.sql additive file only — no DB
+admin/SQL access, not run; live staging uses Circle Worker instead.
+Production unchanged, not deployed.
+Remaining: staging Supabase + migrations, private realtime, admin
+release-hold UI for Circle reports, safeguarding review docs update,
+production approval.
+
+## Addendum 2026-12-31 — Correction: Strangers 1:1 stays + Home/matching design + clean Admin
+Owner correction: 1:1 random Strangers chat STAYS; AI control/report-hold
+applies ONLY to Scout Circle group adda. Restored home card, nav
+(Strangers/Circle/Safety), simple entry, matching, chat menu/Next/chat-over
+alongside exactly-5 AI Circle. Logo kept; name/unit/invite fields removed and
+unit/leader/roster wording removed from UI copy (app bundle search zero for
+"unit code"/"invite"/"roster leader"; only vendor auth library contains an
+invite API name). Home follows Home.pdf exactly (big logo, Meet Scouts./Make
+connections., tagline, two cards with pills, Built for safety list; Circle
+shows Join a group, not Coming soon, since Circle is ON), dark Home.pdf theme
+default site-wide, Light mode toggle kept, header logo+name+Light mode+nav.
+Matching screen per 6_Matching.png: logo upright in centre, double
+orange/green ring rotates/pulses, "Finding your stranger..." / Circle
+"Finding your group...", small real online count below (1:1 backend
+public_stats online; Circle worker online_count = queue+group seen <2min),
+Cancel button. No preview wording — real matching.
+Admin redesigned clean: sidebar, stat cards, reports/moderators/daily tables,
+AI/groups/settings sections, Home.pdf colors, real data + honest gaps.
+Staging: https://scout-connect-2-0-phase-1.scout-connect.pages.dev
+(deployment https://5f482a22.scout-connect.pages.dev, preview).
+Tests: unit ALL PASS; live two-session 1:1 entry->find_match pair->
+broadcast received->end ok, public_stats online=2 real; five-session Circle
+queue 1-4 waiting online 1-4, 5th group of 5 online 5, message AI ok + seen,
+contact-sharing warn, all leave. Temporary Circle test key removed and
+quick-check rejection verified after. Production unchanged, not deployed.
+
+## Addendum 2026-12-31 evening — Logo fix + Circle admin release
+Percent: ~95%.
+Logo: re-extracted from owner PDF at 600dpi, transparent trimmed mark,
+dark/light theme versions, no background box/distortion; header 38px,
+home 118px, matching 104px upright in rotating ring, favicon on dark
+green rounded square. Staging redeployed preview be4daa90, live logo
+verified 200 image/png. Composite previews in docs/screenshots/
+(no headless browser on VM for real screenshot).
+Circle admin: /circle/admin/reports + release-hold + resolve on Circle
+Worker (x-admin-key), Admin Groups UI lists Circle reports/held members
+with Release hold/Resolve; ADMIN_KEY secret set on both staging Workers
+(value local gitignored file only, never chat/git). Live verified:
+circle admin reports returned held test member; API health admin_key true.
+Still parked (owner approval/dashboard): separate staging Supabase +
+migrations run, SUPABASE_SERVICE_ROLE_KEY secret (report_admin_ready
+false), anonymous sign-ins for private realtime, safeguarding sign-off,
+production deploy approval. GitHub push of latest commits pending
+(connector snapshot / credentials).
+Production unchanged.

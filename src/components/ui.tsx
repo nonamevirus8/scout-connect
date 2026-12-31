@@ -67,31 +67,48 @@ export function EmptyState({ title, children }: { title: string; children?: Reac
 export function Skeleton({ label = 'Loading' }: { label?: string }) {
   return <div className="skeleton" role="status" aria-label={label} aria-busy="true" />
 }
-export function Header({ theme, onToggleTheme, navigate, stats }: {
+export function Header({ theme, onToggleTheme, navigate }: {
   theme: 'light' | 'dark'; onToggleTheme: () => void
   navigate: (path: string) => void
-  stats?: { friends: number | null; online: number | null }
 }) {
   return (
     <header className="site-header">
       <button type="button" className="brand brand-btn" onClick={() => navigate('/')}
         aria-label="Scout Connect home">
-        <span className="logo-star" aria-hidden="true">⚜</span><strong>Scout Connect</strong>
+        <img className="logo-img brand-logo" src="/logo.png" alt="" width="40" height="40" /><strong>Scout Connect</strong>
       </button>
-      {stats?.online != null && (
-        <div className="header-stats" aria-label="Live community counters">
-          <span><span className="online-dot" aria-hidden="true" />
-            <strong>{stats.online}</strong> online</span>
-        </div>
-      )}
-      <nav aria-label="Main" className="header-nav">
-        <button type="button" className="header-faq" onClick={() => navigate('/')}>Home</button>
-        <button type="button" className="header-faq" onClick={() => navigate('/safety')}>Safety</button>
-        <button type="button" className="header-faq" onClick={() => navigate('/guidelines')}>Guidelines</button>
-        <button type="button" className="header-faq" onClick={() => navigate('/how-it-works')}>Help</button>
-      </nav>
       <ThemeToggle theme={theme} onToggle={onToggleTheme} />
+      <nav aria-label="Main" className="header-nav">
+        <button type="button" onClick={() => navigate('/scout-strangers')}>Strangers</button>
+        <button type="button" onClick={() => navigate('/scout-circle')}>Circle</button>
+        <button type="button" onClick={() => navigate('/safety')}>Safety</button>
+      </nav>
     </header>
+  )
+}
+/** Matching screen (owner design 6_Matching.png): logo stays upright
+ * in the centre, double orange/green ring rotates/pulses around it,
+ * small real online count below, Cancel button. online=null shows an
+ * honest unavailable line — never a fake count. Real matching only. */
+export function MatchingWait({ title, online, onlineLabel = 'online', onCancel, children }: {
+  title: string; online: number | null; onlineLabel?: string
+  onCancel?: () => void; children?: ReactNode
+}) {
+  return (
+    <div className="matching-wait" role="status" aria-live="polite">
+      <div className="matching-ring" aria-hidden="true">
+        <span className="ring-outer" /><span className="ring-inner" />
+        <img className="matching-logo brand-logo" src="/logo.png" alt="" width="104" height="104" />
+      </div>
+      <h2>{title}</h2>
+      <p className="online-count">
+        {online != null
+          ? <><span className="online-dot" aria-hidden="true" /><strong>{online.toLocaleString()}</strong> {onlineLabel}</>
+          : <span className="muted">Online count unavailable right now</span>}
+      </p>
+      {children}
+      {onCancel && <button type="button" className="ghost matching-cancel" onClick={onCancel}>Cancel</button>}
+    </div>
   )
 }
 export function Footer({ navigate }: { navigate: (path: string) => void }) {
@@ -107,7 +124,7 @@ export function Footer({ navigate }: { navigate: (path: string) => void }) {
           <button key={path} type="button" className="footer-link" onClick={() => navigate(path)}>{label}</button>
         ))}
       </nav>
-      <p className="muted small">© 2026 Scout Connect. All rights reserved. · Two Strangers. One Scout Connection.</p>
+      <p className="muted small">© 2026 Scout Connect · Two Strangers. One Scout Connection.</p>
     </footer>
   )
 }

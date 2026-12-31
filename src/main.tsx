@@ -9,12 +9,15 @@ try {
   const saved = localStorage.getItem('scout-connect.theme')
   const theme = saved === 'dark' || saved === 'light'
     ? saved
-    : window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+    : 'dark' // Home.pdf theme is the site default; Light mode toggle stays
   document.documentElement.dataset.theme = theme
-} catch { /* storage blocked: CSS default (light) applies */ }
+} catch { document.documentElement.dataset.theme = 'dark' }
 
 // Separate admin route: /admin (never linked from the public UI).
 const isAdmin = window.location.pathname.replace(/\/+$/, '') === '/admin'
 createRoot(document.getElementById('root')!).render(
   <StrictMode>{isAdmin ? <Admin /> : <App />}</StrictMode>,
 )
+
+// redeploy: fix corrupted staging asset upload (2026-12-31)
+console.info("Scout Connect staging build 2026-12-31-fix1");

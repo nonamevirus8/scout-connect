@@ -32,7 +32,6 @@ export interface Member {
   id: string
   pseudonym: string
   country: string
-  unit_code?: string | null
   pool: Pool
   banned_at?: string | null
   banned?: boolean | null
@@ -68,12 +67,6 @@ export interface Friend {
   started_at?: string | null
 }
 
-export interface LeaderRow {
-  unit_code: string
-  active_members: number
-  chats: number
-  week_start?: string | null
-}
 
 export interface ScoutRoomInfo {
   roomId: string
@@ -130,7 +123,6 @@ export function parseMember(data: unknown, fallback: Omit<Member, 'id'>): Member
     id,
     pseudonym: str(row, 'pseudonym') ?? fallback.pseudonym,
     country: str(row, 'country') ?? fallback.country,
-    unit_code: str(row, 'unit_code') ?? fallback.unit_code ?? null,
     pool: poolRaw === 'scout' || poolRaw === 'rover' ? poolRaw : fallback.pool,
     banned_at: str(row, 'banned_at'),
     banned: bool(row, 'banned', 'is_banned'),
@@ -172,7 +164,8 @@ export function parsePublicStats(data: unknown): PublicStats {
   if (!row) return { friendsMadeToday: null, scoutsOnline: null }
   return {
     friendsMadeToday: num(row, 'friends_made_today', 'friends_today', 'friendships_today', 'friends'),
-    scoutsOnline: num(row, 'scouts_online', 'online', 'online_now', 'members_online'),
+    scoutsOnline: num(row, 'online', 'online_now', 'members_online') ??
+      ((num(row, 'rovers_online') ?? 0) + (num(row, 'scouts_online') ?? 0) || null),
   }
 }
 

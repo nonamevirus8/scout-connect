@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import Turnstile, { turnstileConfigured, verifyTurnstileToken } from './Turnstile'
+import { MatchingWait } from './ui'
 import { getDeviceToken } from '../lib/deviceToken'
 import {
-  API_URL, REALTIME_PRIVATE, errorMessage, isBannedError, parseIcebreaker, parseMatch, supabase,
+  API_URL, REALTIME_PRIVATE, errorMessage, isBannedError, parseIcebreaker, parseMatch, parsePublicStats, supabase,
   type MatchInfo, type Member, type Pool,
 } from '../lib/supabase'
 
@@ -40,7 +41,7 @@ export function ReportDialog({ pool, matchId, roomId, reportedPseudonym, holdOnR
 
   async function submit() {
     setError(null)
-    if (!API_URL) { setError('Reporting server (VITE_API_URL Worker) is not configured yet, so this report cannot be sent. Please leave the chat and tell your leader.'); return }
+    if (!API_URL) { setError('Reporting server (VITE_API_URL Worker) is not configured yet, so this report cannot be sent. Please leave the chat and tell a trusted adult.'); return }
     if (!token) { setError('Please complete the bot check before sending the report.'); return }
     setBusy(true)
     try {
@@ -61,7 +62,7 @@ export function ReportDialog({ pool, matchId, roomId, reportedPseudonym, holdOnR
       const data = (await r.json().catch(() => ({}))) as { error?: string }
       if (!r.ok) {
         if (r.status === 429) {
-          throw new Error(data.error ?? 'You have reached the report limit (10 reports per day). Please try again tomorrow — if someone is in danger, contact your leader or local emergency services now.')
+          throw new Error(data.error ?? 'You have reached the report limit (10 reports per day). Please try again tomorrow — if someone is in danger, contact a trusted adult or local emergency services now.')
         }
         throw new Error(data.error ?? `Report failed (HTTP ${r.status}). Please try again.`)
       }
@@ -87,7 +88,7 @@ export function ReportDialog({ pool, matchId, roomId, reportedPseudonym, holdOnR
         {done ? (
           <>
             <p role="status">Thank you — your report was sent for review.{holdOnReport
-              ? ' The reported member is now on hold and cannot chat until the roster leader / moderator or an admin reviews it.'
+              ? ' The reported member is now on hold and cannot chat until an admin reviews it.'
               : ' Reports are reviewed by a person; confirmed violations add a strike to the reported member.'}</p>
             <button type="button" className="primary" onClick={onClose}>Done</button>
           </>
@@ -127,24 +128,16 @@ export function ReportDialog({ pool, matchId, roomId, reportedPseudonym, holdOnR
 /* Rover lobby + 1:1 chat (18–25 pool only).                           */
 /* ------------------------------------------------------------------ */
 
-const STANDBY_PROMPTS = [
-  'Standby prompt: think of your favourite campfire song to share.',
-  'Standby prompt: what is the best knot you know — and who taught you?',
-  'Standby prompt: picture your ideal campsite. What is on your left?',
-  'Standby prompt: one skill every Rover should learn before 25?',
-  'Standby prompt: best meal you have ever cooked outdoors?',
-  'Standby prompt: a service project you are proud of?',
-]
-
 const CHAT_SECONDS = 12 * 60
 const FRIEND_AFTER_SECONDS = 5 * 60
 
 interface Msg { id: string; mine: boolean; text: string; at: number }
 
-export default function RoverChat({ member, initialMatch, jamboree, theme, onToggleTheme, onBack, onBanned }: {
+export default function RoverChat({ member, initialMatch, jamboree, meetPref, theme, onToggleTheme, onBack, onBanned }: {
   member: Member
   initialMatch?: MatchInfo | null
   jamboree?: { on: boolean; tag: string | null }
+  meetPref?: string
   theme?: 'light' | 'dark'
   onToggleTheme?: () => void
   onBack: () => void
@@ -154,10 +147,10 @@ export default function RoverChat({ member, initialMatch, jamboree, theme, onTog
   const [friended, setFriended] = useState(Boolean(initialMatch?.friended))
   const [searching, setSearching] = useState(false)
   const [searchSecs, setSearchSecs] = useState(0)
-  const [promptIdx, setPromptIdx] = useState(0)
-  const [countryOnly, setCountryOnly] = useState(false)
-  const [useEventFilter, setUseEventFilter] = useState(Boolean(jamboree?.on && jamboree?.tag))
-  const [eventTag, setEventTag] = useState(jamboree?.tag ?? '')
+  // Country preference was already chosen on the entry form — no extra page.
+  const [countryOnly] = useState(meetPref === 'bangladesh')
+  const [useEventFilter] = useState(Boolean(jamboree?.on && jamboree?.tag))
+  const [eventTag] = useState(jamboree?.tag ?? '')
   const [token, setToken] = useState<string | null>(null)
   const [widgetKey, setWidgetKey] = useState(0)
   const [error, setError] = useState<string | null>(null)
@@ -175,6 +168,9 @@ export default function RoverChat({ member, initialMatch, jamboree, theme, onTog
     initialMatch?.friended ? 'friends' : 'none',
   )
   const [blocked, setBlocked] = useState(false)
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [savedNote, setSavedNote] = useState<string | null>(null)
+  const [online, setOnline] = useState<number | null>(null)
   const [reactions, setReactions] = useState<Record<string, number>>({ like: 0, heart: 0, smile: 0 })
   const chan = useRef<ReturnType<NonNullable<typeof supabase>['channel']> | null>(null)
   const searchTimer = useRef<number | null>(null)
@@ -283,12 +279,22 @@ export default function RoverChat({ member, initialMatch, jamboree, theme, onTog
 
   useEffect(() => () => { void stopSearching(true) }, [stopSearching])
 
+  // Real online count from backend public_stats while waiting — never faked.
+  useEffect(() => {
+    if (!searching || !supabase) return
+    let live = true
+    const load = () => void supabase!.rpc('public_stats').then(({ data, error }) => {
+      if (live && !error) setOnline(parsePublicStats(data).scoutsOnline)
+    })
+    load()
+    const id = window.setInterval(load, 10000)
+    return () => { live = false; window.clearInterval(id) }
+  }, [searching])
+
   useEffect(() => {
     if (!searching) return
     const t = window.setInterval(() => setSearchSecs((s) => s + 1), 1000)
-    const rotate = window.setInterval(
-      () => setPromptIdx((i) => (i + 1) % STANDBY_PROMPTS.length), 4000)
-    return () => { window.clearInterval(t); window.clearInterval(rotate) }
+    return () => { window.clearInterval(t) }
   }, [searching])
 
   async function tryMatch(): Promise<boolean> {
@@ -320,14 +326,16 @@ export default function RoverChat({ member, initialMatch, jamboree, theme, onTog
     return true
   }
 
-  async function startSearch() {
+  const autoStartedFor = useRef<string | null>(null)
+  const [autoBlocked, setAutoBlocked] = useState(false)
+  async function startSearch(tok: string) {
     setError(null)
     if (!supabase) { setError('Backend is not connected yet, so matching is unavailable.'); return }
-    if (!token) { setError('Please complete the bot check before joining the queue.'); return }
     try {
-      await verifyTurnstileToken(token)
+      await verifyTurnstileToken(tok)
     } catch (e) {
       setError(errorMessage(e))
+      setAutoBlocked(true) // no auto-retry loop; user taps Try again
       setToken(null); setWidgetKey((k) => k + 1)
       return
     }
@@ -355,6 +363,7 @@ export default function RoverChat({ member, initialMatch, jamboree, theme, onTog
       if (await tryMatch()) { void supabase.removeChannel(ch); return }
     } catch (e) {
       setError(errorMessage(e, 'Could not join the queue. Please try again.'))
+      setAutoBlocked(true)
       await stopSearching(true)
       void supabase.removeChannel(ch)
       return
@@ -364,6 +373,17 @@ export default function RoverChat({ member, initialMatch, jamboree, theme, onTog
         .catch((e) => setError(errorMessage(e, 'Matching hiccup — still trying…')))
     }, 3000)
   }
+
+  // Owner flow 2026-12-31: Start chatting -> verification -> matching/chat.
+  // No intermediate lobby page: as soon as the quick check passes, matching
+  // starts automatically.
+  useEffect(() => {
+    if (!match && !searching && !autoBlocked && token && autoStartedFor.current !== token) {
+      autoStartedFor.current = token
+      void startSearch(token)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token, match, searching, autoBlocked])
 
   /* ---- chat actions ---- */
   function send() {
@@ -412,6 +432,17 @@ export default function RoverChat({ member, initialMatch, jamboree, theme, onTog
     void chan.current?.send({ type: 'broadcast', event: 'friend', payload: {} })
   }
 
+  function saveChatLocal() {
+    if (!match) return
+    const lines = messages.map((m) => `${m.mine ? nickname : (partnerNick ?? match.partnerPseudonym)}: ${m.text}`)
+    const text = `Scout Connect chat ${match.matchId.slice(0, 8)} — ${new Date(match.startedAt).toLocaleString()}\n\n${lines.join('\n')}`
+    try { localStorage.setItem(`scout-connect.saved-chat.${match.matchId}`, text) } catch { /* ignore */ }
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(new Blob([text], { type: 'text/plain' }))
+    a.download = `scout-connect-chat-${match.matchId.slice(0, 8)}.txt`
+    a.click(); URL.revokeObjectURL(a.href)
+    setSavedNote('Chat saved on this phone.'); setMenuOpen(false)
+  }
   function saveNickname() {
     const nick = nickname.trim().slice(0, 24)
     if (!nick) return
@@ -420,10 +451,10 @@ export default function RoverChat({ member, initialMatch, jamboree, theme, onTog
     void chan.current?.send({ type: 'broadcast', event: 'nickname', payload: { nick } })
   }
 
-  /* ---- render: lobby ---- */
+  /* ---- render: verification -> matching (no intermediate page) ---- */
   if (!match) {
     return (
-      <section className="card" aria-labelledby="rover-lobby-title">
+      <section className="card" aria-labelledby="rover-check-title">
         <div className="chat-topbar">
           <button type="button" className="ghost small" onClick={onBack}>← Back</button>
           {onToggleTheme && (
@@ -431,74 +462,31 @@ export default function RoverChat({ member, initialMatch, jamboree, theme, onTog
               onClick={onToggleTheme}>{theme === 'dark' ? 'Light mode' : 'Dark mode'}</button>
           )}
         </div>
-        <h2 id="rover-lobby-title">Scout Strangers</h2>
-        <p className="muted">You are in the <strong>Rover pool (18–25)</strong> as{' '}
-          <strong>{member.pseudonym}</strong> ({member.country}). You are only ever matched
-          with another Rover in your own age group — never with the Scout pool.</p>
-        {jamboree?.on && (
-          <p className="jamboree-banner" role="status">🎉 Jamboree Mode is on
-            {jamboree.tag ? ` — event: ${jamboree.tag}` : ''}. Connect with Rovers at the event!</p>
-        )}
         {error && <p className="notice error" role="alert">{error}</p>}
-        {blocked && <p className="notice" role="status">That member was blocked on this device and the chat ended. You can also report them from a chat if needed.</p>}
-
-        <fieldset className="field">
-          <legend>Match me with</legend>
-          <div className="pill-row" role="group" aria-label="Country filter">
-            <button type="button" className={countryOnly ? 'pill active' : 'pill'}
-              aria-pressed={countryOnly} disabled={searching}
-              onClick={() => setCountryOnly(true)}>My country ({member.country})</button>
-            <button type="button" className={!countryOnly ? 'pill active' : 'pill'}
-              aria-pressed={!countryOnly} disabled={searching}
-              onClick={() => setCountryOnly(false)}>Anywhere in the world</button>
-          </div>
-        </fieldset>
-
-        {jamboree?.on && (
-          <>
-            <label className="check">
-              <input type="checkbox" checked={useEventFilter} disabled={searching}
-                onChange={(e) => setUseEventFilter(e.target.checked)} />
-              <span>Only connect with Rovers at this event</span>
-            </label>
-            {useEventFilter && (
-              <label className="field">
-                <span>Event tag</span>
-                <input value={eventTag} maxLength={64} disabled={searching}
-                  placeholder={jamboree.tag ?? 'e.g. JAMBOREE-2026'}
-                  onChange={(e) => setEventTag(e.target.value)} />
-              </label>
-            )}
-          </>
-        )}
-
+        {blocked && <p className="notice" role="status">That member was blocked on this device and the chat ended.</p>}
         {searching ? (
           <div aria-live="polite">
-            <p className="searching"><span className="spinner" aria-hidden="true" />
-              Looking for a Scout{countryOnly ? ` in ${member.country}` : ' anywhere'}… ({searchSecs}s)</p>
-            <p className="standby">{STANDBY_PROMPTS[promptIdx]}</p>
-            <p className="muted small">These are scripted standby prompts shown while you wait —
-              no external AI is chatting with you, and no fake partner is being simulated.</p>
+            <MatchingWait title="Finding your stranger..." online={online}
+              onCancel={() => { void stopSearching(true); onBack() }} />
             {searchSecs >= 30 && (
               <p className="notice" role="status">
                 No match yet after 30 seconds — the queue may be quiet right now.
-                Keep waiting{countryOnly ? ', or cancel and try “Anywhere in the world”' : ''},
-                or come back at a busier time. We will not invent a partner for you.
+                Keep waiting, or cancel and come back at a busier time.
+                We will not invent a partner for you.
               </p>
             )}
-            <button type="button" className="ghost" onClick={() => void stopSearching(true)}>
-              Cancel search
-            </button>
           </div>
         ) : (
           <>
+            <h2 id="rover-check-title">One quick check</h2>
+            <p className="muted">This keeps bots out of random chat.</p>
             <Turnstile key={widgetKey} onToken={setToken} />
-            <button type="button" className="primary big" disabled={!token || !turnstileConfigured}
-              onClick={() => void startSearch()}>
-              Find a Rover
-            </button>
-            <p className="muted small">Chats last 12 minutes. After 5 minutes you can send a
-              friend request; mutual friends can reopen the chat any time from your Friends list.</p>
+            {autoBlocked && (
+              <button type="button" className="primary big" disabled={!token || !turnstileConfigured}
+                onClick={() => { setAutoBlocked(false); autoStartedFor.current = null }}>
+                Try again
+              </button>
+            )}
           </>
         )}
       </section>
@@ -527,8 +515,25 @@ export default function RoverChat({ member, initialMatch, jamboree, theme, onTog
             <button type="button" className="theme-pill" aria-pressed={theme === 'dark'}
               onClick={onToggleTheme}>{theme === 'dark' ? 'Light mode' : 'Dark mode'}</button>
           )}
+          <div className="chat-menu-wrap">
+            <button type="button" className="chat-menu-btn" aria-label="Chat menu" aria-expanded={menuOpen}
+              onClick={() => setMenuOpen((v) => !v)}>⋮</button>
+            {menuOpen && (
+              <div className="chat-menu" role="menu">
+                <button type="button" onClick={onBack}>⌂ Back to home</button>
+                <button type="button" onClick={saveChatLocal}>⬇ Save chat on this phone</button>
+                <button type="button" onClick={() => { setMenuOpen(false); if (!friended && elapsed >= FRIEND_AFTER_SECONDS && friendState === 'none') void requestFriend(); else onBack() }}>★ Friends</button>
+                <button type="button" onClick={() => { setMenuOpen(false); setShowNick(true) }}>⚙ Settings</button>
+                <button type="button" className="danger-item" onClick={() => { setMenuOpen(false); setShowReport(true) }}>⚠ Report stranger</button>
+                <button type="button" className="danger-item" onClick={() => { setMenuOpen(false); void endChat('Your partner blocked this chat and left.', { block: true, next: true }) }}>⊘ Block stranger</button>
+              </div>
+            )}
+          </div>
         </div>
       </div>
+      <p className="chat-meta">Chat ID {match.matchId.slice(0, 8)} · {new Date(match.startedAt).toLocaleDateString()}</p>
+      <p className="chat-hello">You are now chatting with a fellow Scout. Say hi!</p>
+      {savedNote && <p className="notice success" role="status">{savedNote}</p>}
 
       {icebreaker && !ended && (
         <p className="icebreaker-pill">Icebreaker: {icebreaker}</p>
@@ -621,18 +626,24 @@ export default function RoverChat({ member, initialMatch, jamboree, theme, onTog
 
       {ended ? (
         <div>
-          <p className="notice" role="status">{ended}</p>
-          <div className="row">
-            <button type="button" className="primary"
-              onClick={() => { setMatch(null); setEnded(null); setFriendState('none'); setFriended(false) }}>
-              Find another Scout
-            </button>
-            <button type="button" className="ghost" onClick={onBack}>Home</button>
-            <button type="button" className="ghost" onClick={() => setShowReport(true)}>Report</button>
+          <p className="stranger-left" role="status">{/partner|left|moved on|blocked/i.test(ended) ? 'Stranger left the chat.' : ended}</p>
+          <div className="chat-over-card">
+            <h3>Chat over. Talk to someone new?</h3>
+            <div className="row">
+              <button type="button" className="ghost" onClick={onBack}>Home</button>
+              <button type="button" className="primary"
+                onClick={() => { setMatch(null); setEnded(null); setFriendState('none'); setFriended(false) }}>
+                New chat
+              </button>
+            </div>
+            <p><button type="button" className="ghost small" onClick={saveChatLocal}>⬇ Save chat on this phone</button></p>
+            <p><button type="button" className="ghost small" onClick={() => setShowReport(true)}>Report stranger</button></p>
           </div>
         </div>
       ) : (
         <form className="composer" onSubmit={(e) => { e.preventDefault(); send() }}>
+          <button type="button" className="next-btn"
+            onClick={() => void endChat('Your partner moved on to the next chat.', { next: true })}>Next</button>
           <label className="sr-only" htmlFor="rover-msg">Message</label>
           <input id="rover-msg" value={draft} maxLength={2000} autoComplete="off"
             placeholder="Type a message..." onChange={(e) => {

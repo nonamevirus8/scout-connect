@@ -633,7 +633,12 @@ export default {
       if (url.pathname === '/api/turnstile/verify' && req.method === 'POST') {
         const body = await readJson(req)
         const token = str(body.token) ?? str(body.turnstile_token) ?? ''
-        const ok = await verifyTurnstile(env, token, req.headers.get('cf-connecting-ip'))
+        // Server-to-server callers (Circle Worker): omit remoteip
+        // entirely (optional; mobile NAT/dual-stack IP mismatch made
+        // siteverify fail after widget success). Direct browser calls
+        // also omit it for the same reason.
+        const ip = null
+        const ok = await verifyTurnstile(env, token, ip)
         return ok
           ? json(req, env, { ok: true })
           : fail(req, env, 'Bot check failed. Please try the verification again.', 403)
