@@ -39,10 +39,19 @@
 //                                one-time access code shown once, KV-hashed
 //   /api/admin/circle/*          proxied Circle admin (key never shared);
 //                                moderators: view/resolve/release only
-// Roles: x-admin-key == ADMIN_KEY = Super Admin (full control, only role
-// that can change settings or add/remove moderators). Moderators sign in
-// with x-admin-email + their access code in x-admin-key and are limited
-// to viewing reports/groups/AI status and resolve/release-hold.
+// Roles: Super Admin = the one owner email + the password the owner
+// set themselves via email OTP (PBKDF2 salted hash in CONFIG_KV) +
+// email OTP token (2-step). Once that password is set, the legacy
+// ADMIN_KEY no longer signs in as Super Admin (it remains only as the
+// server-side Circle-proxy secret). Before setup, key + OTP is the
+// legacy path so the owner is never locked out mid-transition.
+// Moderators sign in with x-admin-email + their access code in
+// x-admin-key and are limited to viewing reports/groups/AI status
+// and resolve/release-hold.
+//   GET  /api/admin/super-password/status  { password_set }
+//   POST /api/admin/super-otp/send|verify  { email, purpose, code? }
+//   POST /api/admin/super-password/set     { email, password } +
+//        x-admin-otp-token (fresh, owner email) -> sets/resets hash
 //   GET  /api/health                      configured booleans (no secrets)
 // Admin routes require the x-admin-key header (constant-time compared).
 // Cron (wrangler.toml): Mondays 00:05 UTC refresh_unit_leaderboard().
@@ -54,6 +63,7 @@ interface AiBinding { run(model: string, input: unknown): Promise<unknown> }
 interface KvBinding {
   get(key: string): Promise<string | null>
   put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>
+  delete(key: string): Promise<void>
 }
 
 interface Env {
@@ -272,12 +282,10 @@ async function saveModerators(env: Env, list: ModeratorAccount[]): Promise<void>
   if (!env.CONFIG_KV) throw new Error('Moderator storage (CONFIG_KV) is not bound yet.')
   await env.CONFIG_KV.put(MODERATORS_KEY, JSON.stringify(list))
 }
-// Brute-force guard: failed moderator sign-ins are counted per
-// email+IP in KV (15-min window); 10 failures lock that pair out.
-// The Super Admin key is a long random secret compared by digest and
-// is never accepted from, or convertible into, a moderator account:
-// there is exactly one Super Admin, created once as the ADMIN_KEY
-// secret, and no endpoint can create or promote another.
+// Brute-force guard: failed sign-ins are counted per email+IP in KV
+// (15-min window); 10 failures lock that pair out. There is exactly
+// one Super Admin (the owner email) and no endpoint can create or
+// promote another; a moderator account can never become Super Admin.
 async function moderatorLockedOut(env: Env, bucket: string): Promise<boolean> {
   try { return Number(await env.CONFIG_KV?.get(bucket) ?? 0) >= 10 } catch { return false }
 }
@@ -287,28 +295,127 @@ async function recordModeratorFailure(env: Env, bucket: string): Promise<void> {
     await env.CONFIG_KV?.put(bucket, String(n), { expirationTtl: 900 })
   } catch { /* KV hiccup must not break sign-in */ }
 }
+
+// ------------------------------------------- Super Admin password
+// The owner sets their own password after proving control of the
+// owner email with a fresh OTP. Only a PBKDF2-HMAC-SHA256 salted
+// hash is stored in CONFIG_KV — never the password itself, never in
+// git/frontend/chat. Once set, ADMIN_KEY sign-in is retired.
+const SUPER_PASSWORD_KEY = 'super_admin_password_v1'
+const SUPER_PBKDF2_ITERATIONS = 100000
+interface SuperPassword {
+  email: string; salt: string; hash: string; iterations: number
+  algo: string; created_at: string; updated_at: string
+}
+async function loadSuperPassword(env: Env): Promise<SuperPassword | null> {
+  try {
+    const raw = await env.CONFIG_KV?.get(SUPER_PASSWORD_KEY)
+    const rec = raw ? JSON.parse(raw) : null
+    return rec && typeof rec.email === 'string' &&
+      typeof rec.salt === 'string' && typeof rec.hash === 'string' &&
+      typeof rec.iterations === 'number' ? rec as SuperPassword : null
+  } catch { return null }
+}
+const bytesToHex = (b: Uint8Array): string =>
+  [...b].map((x) => x.toString(16).padStart(2, '0')).join('')
+const hexToBytes = (hex: string): Uint8Array =>
+  new Uint8Array((hex.match(/../g) ?? []).map((h) => parseInt(h, 16)))
+async function pbkdf2Hex(password: string, saltHex: string, iterations: number): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    'raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits'])
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', hash: 'SHA-256', salt: hexToBytes(saltHex), iterations },
+    key, 256)
+  return bytesToHex(new Uint8Array(bits))
+}
+function timingSafeEqualHex(a: string, b: string): boolean {
+  let diff = a.length ^ b.length
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i)
+  }
+  return diff === 0
+}
+async function superPasswordOk(
+  req: Request, env: Env, owner: string, provided: string,
+  record: SuperPassword,
+): Promise<boolean> {
+  if (!provided || record.email !== owner) return false
+  const bucket = `super_login_fail:${owner}:${req.headers.get('cf-connecting-ip') ?? 'unknown'}`
+  if (await moderatorLockedOut(env, bucket)) return false
+  const hash = await pbkdf2Hex(provided, record.salt, record.iterations)
+  if (!timingSafeEqualHex(hash, record.hash)) {
+    await recordModeratorFailure(env, bucket)
+    return false
+  }
+  try { await env.CONFIG_KV?.delete(bucket) } catch { /* best effort */ }
+  return true
+}
+// Verify a Supabase Auth session token really belongs to the owner
+// email; also surface its issued-at so password set/reset can demand
+// a fresh OTP (<= 15 min), not an old lingering session.
+async function verifyOtpSession(
+  env: Env, token: string, owner: string,
+): Promise<{ email: string; iat: number | null } | null> {
+  if (!token || !env.SUPABASE_ANON_KEY) return null
+  const u = await fetch(`${env.SUPABASE_URL}/auth/v1/user`, {
+    headers: { apikey: env.SUPABASE_ANON_KEY,
+      authorization: `Bearer ${token}` },
+  }).catch(() => null)
+  if (!u?.ok) return null
+  const user = await u.json().catch(() => null) as { email?: string } | null
+  if (!user || normEmail(user.email) !== owner) return null
+  let iat: number | null = null
+  try {
+    const payload = JSON.parse(atob(
+      token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))) as { iat?: unknown }
+    iat = typeof payload.iat === 'number' ? payload.iat : null
+  } catch { iat = null }
+  return { email: owner, iat }
+}
+// Best-effort KV rate limits for unauthenticated setup/reset OTP
+// sends, so strangers cannot spam the owner inbox: a global send
+// cooldown plus a per-IP hourly cap. KV is eventually consistent,
+// so this is a brake, not a hard guarantee — Supabase Auth also
+// rate-limits OTP sends per email.
+async function otpSendAllowed(env: Env, ip: string): Promise<boolean> {
+  try {
+    if (await env.CONFIG_KV?.get('super_otp_send_cooldown')) return false
+    const bucket = `super_otp_send_ip:${ip}`
+    const n = Number(await env.CONFIG_KV?.get(bucket) ?? 0)
+    if (n >= 5) return false
+    await env.CONFIG_KV?.put('super_otp_send_cooldown', '1', { expirationTtl: 60 })
+    await env.CONFIG_KV?.put(bucket, String(n + 1), { expirationTtl: 3600 })
+    return true
+  } catch { return true }
+}
+
 async function adminIdentity(req: Request, env: Env): Promise<AdminIdentity | null> {
   const email = normEmail(req.headers.get('x-admin-email'))
-  if (await adminKeyOk(req, env)) {
-    // The one Super Admin is bound to a single owner email; the key
-    // with any other email is rejected (no shared/alias super admins).
-    const owner = normEmail(env.SUPER_ADMIN_EMAIL)
-    if (email && owner && email !== owner) return null
-    // High security 2-step: admin key (step 1) + email OTP session
-    // token for the owner email (step 2), verified with Supabase Auth.
-    if (env.SUPER_ADMIN_2STEP === 'true' && owner) {
-      const otpToken = req.headers.get('x-admin-otp-token') ?? ''
-      if (!otpToken || !env.SUPABASE_ANON_KEY) return null
-      const u = await fetch(`${env.SUPABASE_URL}/auth/v1/user`, {
-        headers: { apikey: env.SUPABASE_ANON_KEY,
-          authorization: `Bearer ${otpToken}` },
-      }).catch(() => null)
-      if (!u?.ok) return null
-      const user = await u.json().catch(() => null) as { email?: string } | null
-      if (!user || normEmail(user.email) !== owner) return null
+  const owner = normEmail(env.SUPER_ADMIN_EMAIL)
+  const provided = req.headers.get('x-admin-key') ?? ''
+  const passwordRecord = owner ? await loadSuperPassword(env) : null
+  // Super Admin: bound to the single owner email (no aliases).
+  if (owner && (email === owner || (!email && !passwordRecord))) {
+    if (passwordRecord) {
+      // Password set => legacy ADMIN_KEY sign-in is RETIRED; only
+      // the owner's own password (salted hash) is accepted.
+      if (!(await superPasswordOk(req, env, owner, provided, passwordRecord))) {
+        return null
+      }
+    } else if (!(await adminKeyOk(req, env))) {
+      return null // pre-setup legacy path: key + OTP (below)
+    }
+    // High security 2-step: password/key (step 1) + email OTP
+    // session token for the owner email (step 2).
+    if (env.SUPER_ADMIN_2STEP === 'true') {
+      const session = await verifyOtpSession(
+        env, req.headers.get('x-admin-otp-token') ?? '', owner)
+      if (!session) return null
     }
     return { role: 'super_admin', email: owner }
   }
+  if (owner && email === owner) return null // unreachable guard
+  if (await adminKeyOk(req, env)) return null // key + wrong email
   const code = req.headers.get('x-admin-key') ?? ''
   if (!email || !code || !env.CONFIG_KV) return null
   const bucket = `admin_login_fail:${email}:${req.headers.get('cf-connecting-ip') ?? 'unknown'}`
@@ -632,22 +739,83 @@ async function loadSocialLinks(env: Env): Promise<SocialLink[]> {
 
 // ----------------------------------------------------------------- admin
 async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> {
-  // Super Admin 2-step email OTP: sending/verifying requires the
-  // admin key first (step 1), so strangers cannot spam the owner
-  // inbox or probe codes. Codes are Supabase Auth email OTPs.
+  const owner = normEmail(env.SUPER_ADMIN_EMAIL)
+  // Whether the owner has set their own password yet. The admin UI
+  // uses this to show first-time setup vs normal sign-in. Reveals
+  // only a boolean, never any credential material.
+  if (url.pathname === '/api/admin/super-password/status' && req.method === 'GET') {
+    return json(req, env, { ok: true,
+      password_set: Boolean(owner && await loadSuperPassword(env)) })
+  }
+  // Super Admin email OTP (Supabase Auth codes), three purposes:
+  //  login  - password already set: the password must verify first
+  //           (step 1), so strangers cannot spam/probe the inbox.
+  //  setup  - no password yet: owner proves email control, then
+  //           sets their own password. Rate-limited send.
+  //  reset  - forgot password: fresh email OTP, then set a new one.
+  //           Rate-limited send (global cooldown + per-IP cap).
   if ((url.pathname === '/api/admin/super-otp/send' ||
-       url.pathname === '/api/admin/super-otp/verify') && req.method === 'POST') {
-    if (!(await adminKeyOk(req, env))) {
-      return fail(req, env, 'Admin key required.', 401)
-    }
-    const owner = normEmail(env.SUPER_ADMIN_EMAIL)
+       url.pathname === '/api/admin/super-otp/verify' ||
+       url.pathname === '/api/admin/super-password/set') && req.method === 'POST') {
     const body = await readJson(req)
     if (!owner || normEmail(body.email) !== owner) {
       return fail(req, env, 'Super Admin email does not match.', 403)
     }
     if (!env.SUPABASE_ANON_KEY) return fail(req, env, 'Email OTP is not configured yet.', 503)
+    const record = await loadSuperPassword(env)
+    const purpose = str(body.purpose) ?? (record ? 'login' : 'setup')
+    if (!['login', 'setup', 'reset'].includes(purpose)) {
+      return fail(req, env, 'Unknown OTP purpose.', 400)
+    }
+    if (purpose === 'setup' && record) {
+      return fail(req, env, 'A Super Admin password is already set. Sign in, or use reset.', 409)
+    }
+    const ip = req.headers.get('cf-connecting-ip') ?? 'unknown'
+    if (url.pathname === '/api/admin/super-password/set') {
+      // Set/reset demands a FRESH OTP session for the owner email.
+      const session = await verifyOtpSession(
+        env, req.headers.get('x-admin-otp-token') ?? '', owner)
+      const fresh = session?.iat != null &&
+        Math.floor(Date.now() / 1000) - session.iat <= 900
+      if (!session || !fresh) {
+        return fail(req, env, 'Verify a fresh email code first, then set your password.', 401)
+      }
+      const password = typeof body.password === 'string' ? body.password : ''
+      if (password.length < 12 || password.length > 128) {
+        return fail(req, env, 'Password must be 12-128 characters. A long phrase you remember is best.', 400)
+      }
+      if (password.toLowerCase().includes(owner.split('@')[0].toLowerCase())) {
+        return fail(req, env, 'Password must not contain your email name.', 400)
+      }
+      if (!env.CONFIG_KV) return fail(req, env, 'Password storage (CONFIG_KV) is not bound yet.', 503)
+      const salt = bytesToHex(crypto.getRandomValues(new Uint8Array(16)))
+      const nowIso = new Date().toISOString()
+      const next: SuperPassword = {
+        email: owner, salt,
+        hash: await pbkdf2Hex(password, salt, SUPER_PBKDF2_ITERATIONS),
+        iterations: SUPER_PBKDF2_ITERATIONS, algo: 'PBKDF2-HMAC-SHA256',
+        created_at: record?.created_at ?? nowIso, updated_at: nowIso,
+      }
+      await env.CONFIG_KV.put(SUPER_PASSWORD_KEY, JSON.stringify(next))
+      try { await env.CONFIG_KV.delete(`super_login_fail:${owner}:${ip}`) } catch { /* best effort */ }
+      // From this moment the legacy ADMIN_KEY no longer signs in.
+      return json(req, env, { ok: true, password_set: true,
+        note: 'Password set. Sign in with your password + a fresh email code.' })
+    }
+    if (purpose === 'login') {
+      if (!record) {
+        return fail(req, env, 'No Super Admin password is set yet. Use first-time setup.', 409)
+      }
+      const provided = req.headers.get('x-admin-key') ?? ''
+      if (!(await superPasswordOk(req, env, owner, provided, record))) {
+        return fail(req, env, 'Enter your Super Admin password first.', 401)
+      }
+    }
     const authHeaders = { apikey: env.SUPABASE_ANON_KEY, 'content-type': 'application/json' }
     if (url.pathname.endsWith('/send')) {
+      if (!(await otpSendAllowed(env, ip))) {
+        return fail(req, env, 'A code was sent recently. Wait a minute, check inbox/spam, then retry.', 429)
+      }
       const r = await fetch(`${env.SUPABASE_URL}/auth/v1/otp`, {
         method: 'POST', headers: authHeaders,
         body: JSON.stringify({ email: owner, create_user: true }),
@@ -656,11 +824,15 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
         const e = await r?.json().catch(() => ({})) as { msg?: string; message?: string }
         return fail(req, env, e?.msg ?? e?.message ?? 'Could not send the email code. Please retry.', 502)
       }
-      return json(req, env, { ok: true, sent_to: owner })
+      return json(req, env, { ok: true, sent_to: owner, purpose })
     }
     const code = str(body.code)
     if (!code || !/^\d{6,8}$/.test(code)) {
       return fail(req, env, 'Enter the code from your email.', 400)
+    }
+    const failBucket = `super_otp_fail:${owner}:${ip}`
+    if (purpose !== 'login' && await moderatorLockedOut(env, failBucket)) {
+      return fail(req, env, 'Too many wrong codes. Wait 15 minutes, then request a new code.', 429)
     }
     const r = await fetch(`${env.SUPABASE_URL}/auth/v1/verify`, {
       method: 'POST', headers: authHeaders,
@@ -670,13 +842,15 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
       { access_token?: string; user?: { email?: string } } | null
     if (!r?.ok || !session?.access_token ||
         normEmail(session.user?.email) !== owner) {
+      if (purpose !== 'login') await recordModeratorFailure(env, failBucket)
       return fail(req, env, 'That code is wrong or expired. Request a new one.', 401)
     }
-    return json(req, env, { ok: true, otp_token: session.access_token })
+    try { await env.CONFIG_KV?.delete(failBucket) } catch { /* best effort */ }
+    return json(req, env, { ok: true, otp_token: session.access_token, purpose })
   }
   const identity = await adminIdentity(req, env)
   if (!identity) {
-    return fail(req, env, 'Admin sign-in required (Super Admin key, or moderator email + access code).', 401)
+    return fail(req, env, 'Admin sign-in required (Super Admin password + email code, or moderator email + access code).', 401)
   }
   const path = url.pathname
   const isSuper = identity.role === 'super_admin'
@@ -808,6 +982,9 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
   if (path === '/api/admin/moderator-accounts/add') {
     const email = normEmail(body.email)
     if (!email) return fail(req, env, 'A valid moderator email is required.', 400)
+    if (owner && email === owner) {
+      return fail(req, env, 'The Super Admin email cannot be a moderator account.', 400)
+    }
     const list = await loadModerators(env)
     const accessCode = randomCode()
     const salt = randomCode(12)
@@ -951,6 +1128,7 @@ export default {
           admin_key: secretReady(env.ADMIN_KEY),
           ai_binding: Boolean(env.AI),
           config_kv: Boolean(env.CONFIG_KV),
+          super_admin_password_set: Boolean(await loadSuperPassword(env)),
           ai_model: env.AI ? AI_MODEL : null,
           report_admin_ready: Boolean(env.SUPABASE_URL) &&
             secretReady(env.SUPABASE_SERVICE_ROLE_KEY) &&

@@ -3,11 +3,12 @@ import { API_URL, errorMessage, type Pool } from '../lib/supabase'
 import { AI_MODERATION_ENABLED, SCOUT_CIRCLE_ENABLED } from '../lib/flags'
 
 /* /admin — separate route, never linked from the public UI.
- * Super Admin (the one ADMIN_KEY, created once, full control) or a
- * moderator (email + access code issued by the Super Admin, limited
- * to report/group review). Credentials live in memory only and are
- * never bundled into the frontend build. There is no way to create
- * another Super Admin from the app. */
+ * Super Admin: the one owner email + the password the owner set
+ * themselves via email OTP (server stores only a salted hash) +
+ * email code (2-step, full control). Once set, the legacy admin
+ * key no longer signs in. Moderator: email + access code issued
+ * by the Super Admin, limited to report/group review. Credentials
+ * live in memory only. No way to create another Super Admin. */
 
 interface Report {
   report_id: string
@@ -49,6 +50,13 @@ export default function Admin() {
   const [otpCode, setOtpCode] = useState('')
   const [otpToken, setOtpToken] = useState('')
   const [otpSent, setOtpSent] = useState(false)
+  const [passwordSet, setPasswordSet] = useState<boolean | null>(null)
+  const [authMode, setAuthMode] = useState<'login' | 'setup' | 'reset'>('login')
+  const [newPassword, setNewPassword] = useState('')
+  const [confirmPassword, setConfirmPassword] = useState('')
+  const [changeCode, setChangeCode] = useState('')
+  const [changePw, setChangePw] = useState('')
+  const [changePw2, setChangePw2] = useState('')
   const isSuperLogin = email.trim().toLowerCase() === 'manikmia2049@gmail.com'
   const [role, setRole] = useState<'super_admin'|'moderator'|null>(null)
   const isSuper = role === 'super_admin'
@@ -80,14 +88,18 @@ export default function Admin() {
   const [updatedAt, setUpdatedAt] = useState<Date|null>(null)
   const loadingRef = useRef(false)
   const otpTokenRef = useRef('')
+  const keyRef = useRef('')
 
-  async function call(path: string, body?: unknown): Promise<Record<string, unknown>> {
+  async function call(path: string, body?: unknown,
+    opts?: { key?: string; otpToken?: string }): Promise<Record<string, unknown>> {
     if (!API_URL) throw new Error('VITE_API_URL (Worker) is not configured yet.')
+    const otp = opts?.otpToken ?? otpTokenRef.current ?? otpToken
     const r = await fetch(`${API_URL}${path}`, {
       method: body ? 'POST' : 'GET',
-      headers: { 'content-type': 'application/json', 'x-admin-key': key,
+      headers: { 'content-type': 'application/json',
+        'x-admin-key': opts?.key ?? keyRef.current ?? key,
         ...(email.trim() ? { 'x-admin-email': email.trim().toLowerCase() } : {}),
-        ...((otpTokenRef.current || otpToken) ? { 'x-admin-otp-token': otpTokenRef.current || otpToken } : {}) },
+        ...(otp ? { 'x-admin-otp-token': otp } : {}) },
       body: body ? JSON.stringify(body) : undefined,
     })
     const data = (await r.json().catch(() => ({}))) as { error?: string }
@@ -116,25 +128,97 @@ export default function Admin() {
     finally { setBusy(false) }
   }
 
-  async function sendOtp() {
+  // First-time setup vs normal sign-in, decided by the server.
+  useEffect(() => {
+    if (!API_URL) return
+    void fetch(`${API_URL}/api/admin/super-password/status`)
+      .then((r) => r.json())
+      .then((d: { password_set?: boolean }) => {
+        setPasswordSet(d.password_set === true)
+        if (d.password_set !== true) setAuthMode('setup')
+      })
+      .catch(() => { /* login + reset links still work */ })
+  }, [])
+
+  async function sendSuperOtp(purpose: 'login' | 'setup' | 'reset') {
     setError(null); setNote(null); setBusy(true)
     try {
-      await call('/api/admin/super-otp/send', { email: email.trim().toLowerCase() })
+      await call('/api/admin/super-otp/send',
+        { email: email.trim().toLowerCase(), purpose },
+        purpose === 'login' ? undefined : { key: '' })
       setOtpSent(true)
       setNote('Code sent to manikmia2049@gmail.com — check inbox/spam, then enter it below.')
     } catch (e) { setError(errorMessage(e, 'Could not send the email code.')) }
     finally { setBusy(false) }
   }
+  async function verifySuperOtp(purpose: 'login' | 'setup' | 'reset', code: string) {
+    const d = await call('/api/admin/super-otp/verify',
+      { email: email.trim().toLowerCase(), code: code.trim(), purpose },
+      purpose === 'login' ? undefined : { key: '' })
+    otpTokenRef.current = String(d.otp_token)
+    setOtpToken(String(d.otp_token))
+    return String(d.otp_token)
+  }
   async function verifyOtpAndLoad() {
     setError(null); setNote(null); setBusy(true)
     try {
-      const d = await call('/api/admin/super-otp/verify',
-        { email: email.trim().toLowerCase(), code: otpCode.trim() })
-      otpTokenRef.current = String(d.otp_token)
-      setOtpToken(String(d.otp_token))
+      await verifySuperOtp('login', otpCode)
       setNote('Email verified. Loading Super Admin…')
       await load()
     } catch (e) { setError(errorMessage(e, 'That code is wrong or expired.')); setBusy(false) }
+  }
+  // Setup / reset: fresh email code proves the owner, then the
+  // owner-chosen password is sent once over HTTPS and stored
+  // server-side only as a salted hash. Nobody else ever sees it.
+  async function setPasswordAndLoad() {
+    setError(null); setNote(null)
+    if (newPassword.length < 12) {
+      setError('Password must be at least 12 characters. A long phrase you remember is best.')
+      return
+    }
+    if (newPassword !== confirmPassword) {
+      setError('The two passwords do not match. Type the same password twice.')
+      return
+    }
+    setBusy(true)
+    try {
+      const token = await verifySuperOtp(authMode === 'reset' ? 'reset' : 'setup', otpCode)
+      await call('/api/admin/super-password/set',
+        { email: email.trim().toLowerCase(), password: newPassword },
+        { key: '', otpToken: token })
+      keyRef.current = newPassword
+      setKey(newPassword)
+      setNewPassword(''); setConfirmPassword(''); setOtpCode('')
+      setPasswordSet(true); setAuthMode('login')
+      setNote('Your Super Admin password is set. Loading…')
+      await load()
+    } catch (e) {
+      setError(errorMessage(e, 'Could not set the password. Request a fresh code and retry.'))
+      setBusy(false)
+    }
+  }
+  async function changePassword() {
+    setError(null); setNote(null)
+    if (changePw.length < 12) {
+      setError('New password must be at least 12 characters.')
+      return
+    }
+    if (changePw !== changePw2) {
+      setError('The two new passwords do not match.')
+      return
+    }
+    setBusy(true)
+    try {
+      const token = await verifySuperOtp('login', changeCode)
+      await call('/api/admin/super-password/set',
+        { email: email.trim().toLowerCase(), password: changePw },
+        { key: '', otpToken: token })
+      keyRef.current = changePw
+      setKey(changePw)
+      setChangePw(''); setChangePw2(''); setChangeCode('')
+      setNote('Super Admin password changed. Use the new password next sign-in.')
+    } catch (e) { setError(errorMessage(e, 'Could not change the password.')) }
+    finally { setBusy(false) }
   }
   async function load(filter: 'all' | Pool = poolFilter) {
     setError(null); setNote(null); setBusy(true)
@@ -145,7 +229,7 @@ export default function Admin() {
       myRole = me.role === 'super_admin' ? 'super_admin' : 'moderator'
       setRole(myRole)
     } catch (e) {
-      setError(errorMessage(e, 'Sign-in failed. Super Admin: use the admin key. Moderator: use your email + access code.'))
+      setError(errorMessage(e, 'Sign-in failed. Super Admin: password + email code. Moderator: email + access code.'))
       setBusy(false); return
     }
     try { await loadCircle(); circleOk = true } catch { /* circle admin may be unconfigured */ }
@@ -194,7 +278,7 @@ export default function Admin() {
       setLoaded(true)
     } catch (e) {
       if (circleOk) { setLoaded(true); setNote('Circle admin connected. Strangers report backend still needs its Worker secrets.') }
-      else setError(errorMessage(e, 'Could not load reports. Check the admin key and Worker.'))
+      else setError(errorMessage(e, 'Could not load reports. Check your sign-in and Worker.'))
     } finally {
       setBusy(false)
     }
@@ -339,31 +423,70 @@ export default function Admin() {
         {!loaded ? (
           <section className="card admin-login" aria-label="Admin sign in">
             <img className="brand-logo" src="/logo.png" alt="" width="64" height="64" />
-            <h2>Welcome back</h2>
-            <p className="muted">Super Admin (manikmia2049@gmail.com): admin key + email code (2-step, full control).
-              Moderator: enter your email + the access code the Super Admin gave you (limited access).</p>
+            <h2>{isSuperLogin && authMode === 'setup' ? 'Set your Super Admin password'
+              : isSuperLogin && authMode === 'reset' ? 'Reset Super Admin password'
+              : 'Welcome back'}</h2>
+            <p className="muted">{isSuperLogin && authMode !== 'login'
+              ? 'Step 1: send a code to manikmia2049@gmail.com. Step 2: enter the code and choose your own password (12+ characters). Only you will know it — the server stores only a salted hash. After this, sign-in is password + email code (2-step); the old admin key stops working.'
+              : 'Super Admin (manikmia2049@gmail.com): your password + email code (2-step, full control). Moderator: enter your email + the access code the Super Admin gave you (limited access).'}</p>
             <form onSubmit={(e) => { e.preventDefault();
-              if (isSuperLogin && !otpToken) { if (otpSent) void verifyOtpAndLoad(); else void sendOtp() }
-              else void load() }}>
+              if (!isSuperLogin) { void load(); return }
+              if (authMode !== 'login') {
+                if (otpSent) void setPasswordAndLoad()
+                else void sendSuperOtp(authMode)
+              } else if (!otpSent) void sendSuperOtp('login')
+              else void verifyOtpAndLoad() }}>
               <label className="field"><span>Email</span>
                 <input type="email" value={email} autoComplete="username" placeholder="manikmia2049@gmail.com or moderator email"
                   onChange={(e) => setEmail(e.target.value)} /></label>
-              <label className="field"><span>{email.trim() ? 'Access code' : 'Super Admin key'}</span>
-                <input type="password" value={key} autoComplete="off" placeholder="••••••••"
-                  onChange={(e) => setKey(e.target.value)} /></label>
-              {isSuperLogin && (
-                <label className="field"><span>Email code (2-step)</span>
+              {isSuperLogin && authMode !== 'login' ? (<>
+                <label className="field"><span>Email code</span>
                   <input inputMode="numeric" autoComplete="one-time-code" value={otpCode}
                     placeholder={otpSent ? 'Enter code from email' : 'Press “Send email code” first'}
-                    onChange={(e) => setOtpCode(e.target.value)} /></label>)}
+                    onChange={(e) => setOtpCode(e.target.value)} /></label>
+                <label className="field"><span>New Super Admin password (12+ characters)</span>
+                  <input type="password" value={newPassword} autoComplete="new-password"
+                    placeholder="A long phrase only you know"
+                    onChange={(e) => setNewPassword(e.target.value)} /></label>
+                <label className="field"><span>Repeat password</span>
+                  <input type="password" value={confirmPassword} autoComplete="new-password"
+                    placeholder="Same password again"
+                    onChange={(e) => setConfirmPassword(e.target.value)} /></label>
+              </>) : (<>
+                <label className="field"><span>{isSuperLogin ? 'Super Admin password' : 'Access code'}</span>
+                  <input type="password" value={key}
+                    autoComplete={isSuperLogin ? 'current-password' : 'off'} placeholder="••••••••"
+                    onChange={(e) => { setKey(e.target.value); keyRef.current = e.target.value }} /></label>
+                {isSuperLogin && (
+                  <label className="field"><span>Email code (2-step)</span>
+                    <input inputMode="numeric" autoComplete="one-time-code" value={otpCode}
+                      placeholder={otpSent ? 'Enter code from email' : 'Press “Send email code” first'}
+                      onChange={(e) => setOtpCode(e.target.value)} /></label>)}
+              </>)}
               <button type="submit" className="primary big start-btn"
-                disabled={!key || busy || !API_URL || (isSuperLogin && otpSent && !otpCode.trim())}>
+                disabled={busy || !API_URL
+                  || (isSuperLogin && authMode !== 'login'
+                    ? (otpSent && (!otpCode.trim() || !newPassword || !confirmPassword))
+                    : !key || (isSuperLogin && otpSent && !otpCode.trim()))}>
                 {busy ? 'Please wait…'
                   : isSuperLogin && !otpSent ? 'Send email code'
+                  : isSuperLogin && authMode !== 'login' ? 'Set password & sign in'
                   : isSuperLogin ? 'Verify code & sign in' : 'Sign in'}</button>
               {isSuperLogin && otpSent && (
-                <button type="button" className="ghost" disabled={busy || !key}
-                  onClick={() => void sendOtp()}>Resend code</button>)}
+                <button type="button" className="ghost" disabled={busy}
+                  onClick={() => void sendSuperOtp(authMode)}>Resend code</button>)}
+              {isSuperLogin && authMode === 'login' && passwordSet !== false && (
+                <button type="button" className="ghost" disabled={busy}
+                  onClick={() => { setAuthMode('reset'); setOtpSent(false); setOtpCode('') }}>
+                  Forgot password? Reset with email code</button>)}
+              {isSuperLogin && authMode === 'login' && passwordSet === false && (
+                <button type="button" className="ghost" disabled={busy}
+                  onClick={() => { setAuthMode('setup'); setOtpSent(false); setOtpCode('') }}>
+                  First time? Set your password</button>)}
+              {isSuperLogin && authMode !== 'login' && passwordSet === true && (
+                <button type="button" className="ghost" disabled={busy}
+                  onClick={() => { setAuthMode('login'); setOtpSent(false); setOtpCode('') }}>
+                  Back to sign in</button>)}
             </form>
           </section>
         ) : (<>
@@ -531,6 +654,24 @@ export default function Admin() {
 
           {section === 'settings' && isSuper && (
             <section className="card">
+              <h2>Super Admin password</h2>
+              <p className="muted">Your own password + email code (2-step). The server stores
+                only a salted hash — nobody can see your password. To change it: send a fresh
+                email code, enter it with the new password. The old admin key no longer signs in.</p>
+              <button type="button" className="ghost" disabled={busy}
+                onClick={() => void sendSuperOtp('login')}>Send email code</button>
+              <label className="field"><span>Email code</span>
+                <input inputMode="numeric" autoComplete="one-time-code" value={changeCode}
+                  placeholder="Enter code from email"
+                  onChange={(e) => setChangeCode(e.target.value)} /></label>
+              <label className="field"><span>New password (12+ characters)</span>
+                <input type="password" value={changePw} autoComplete="new-password"
+                  onChange={(e) => setChangePw(e.target.value)} /></label>
+              <label className="field"><span>Repeat new password</span>
+                <input type="password" value={changePw2} autoComplete="new-password"
+                  onChange={(e) => setChangePw2(e.target.value)} /></label>
+              <button type="button" className="primary" disabled={busy || !changeCode.trim() || !changePw || !changePw2}
+                onClick={() => void changePassword()}>Change password</button>
               <h2>Moderator accounts ({modAccounts.length})</h2>
               <p className="muted">Super Admin only. Add a moderator by email — they sign in at
                 /admin with that email + the access code shown once here. Moderators can review

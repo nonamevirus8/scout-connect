@@ -189,6 +189,21 @@ ok('1:1 no AI hold', !roverChat.includes('moderateMessage') && !roverChat.includ
 ok('matching ring upright logo + online', uiSrc.includes('MatchingWait') && uiSrc.includes('matching-ring') && css.includes('@keyframes ring-spin') && roverChat.includes('Finding your stranger...'))
 ok('both queues use MatchingWait', roverChat.includes('<MatchingWait') && circleRoom.includes('<MatchingWait'))
 ok('real online counts', roverChat.includes("rpc('public_stats')") && readFileSync('worker-circle/src/index.ts','utf8').includes('online_count'))
+
+// --- Super Admin set-own-password via email OTP (2027-01-01) ---
+const workerPw = readFileSync('worker/src/index.ts','utf8')
+const adminPw = readFileSync('src/components/Admin.tsx','utf8')
+ok('super password status endpoint', workerPw.includes('/api/admin/super-password/status') && adminPw.includes('super-password/status'))
+ok('super password set endpoint fresh otp', workerPw.includes('/api/admin/super-password/set') && workerPw.includes('Verify a fresh email code first') && workerPw.includes('<= 900'))
+ok('super password PBKDF2 salted hash KV only', workerPw.includes('PBKDF2-HMAC-SHA256') && workerPw.includes('super_admin_password_v1') && workerPw.includes('SUPER_PBKDF2_ITERATIONS = 100000') && !workerPw.includes('password: next'))
+ok('legacy admin key retired after password set', workerPw.includes('legacy ADMIN_KEY sign-in is RETIRED') && workerPw.includes('superPasswordOk(req, env, owner, provided, passwordRecord)'))
+ok('otp purposes login/setup/reset + rate limit', workerPw.includes("['login', 'setup', 'reset']") && workerPw.includes('otpSendAllowed') && workerPw.includes('super_otp_send_cooldown'))
+ok('login otp requires password first', workerPw.includes('Enter your Super Admin password first.'))
+ok('password policy 12+ and confirm in UI', workerPw.includes('password.length < 12') && adminPw.includes('Set your Super Admin password') && adminPw.includes('Repeat password') && adminPw.includes('newPassword !== confirmPassword'))
+ok('forgot reset + settings change password UI', adminPw.includes('Forgot password? Reset with email code') && adminPw.includes('Change password') && adminPw.includes('setPasswordAndLoad'))
+ok('owner email cannot be moderator', workerPw.includes('cannot be a moderator account'))
+ok('no admin-key login copy in UI', !adminPw.includes('admin key + email code'))
+
 console.log(fail ? `\n${fail} FAILURES` : '\nALL PASS')
 process.exit(fail ? 1 : 0)
 
