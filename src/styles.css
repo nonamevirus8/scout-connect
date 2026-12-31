@@ -699,3 +699,124 @@ a,.inline-link,.header-faq{color:var(--primary-accent)}
    hideWidget is primary; this is the no-flash safety net. */
 body[data-tawk-visible="false"] iframe[src*="tawk.to"],
 body[data-tawk-visible="false"] div[id^="tawk"]{display:none!important}
+
+/* ==== Professional alignment system (owner 2027-01-01) ====
+   One centered container everywhere: header, page, footer share the
+   same edges; reading pages (Privacy/Terms/Support/…) sit in a
+   narrower centered column, title centered, body left for readability. */
+:root{--container:1120px;--content:760px;--gutter:20px}
+html,body{overflow-x:hidden}
+.page{width:100%;max-width:var(--container);margin-inline:auto;
+  padding:28px var(--gutter) 48px}
+.site-header{padding-inline:max(var(--gutter),calc((100vw - var(--container))/2 + var(--gutter)))}
+.header-nav{padding-inline:0}
+@media(min-width:900px){
+  .site-header{flex-wrap:nowrap}
+  .header-nav{width:auto;order:2;margin-inline:auto;padding:0}
+  .theme-pill{order:3;margin-left:0;flex:none}
+  .brand{margin-right:0;flex:none}
+}
+/* Reading pages */
+.prose{width:100%;max-width:var(--content);margin-inline:auto;
+  background:var(--bg-card);border:1px solid var(--border-color);
+  border-radius:24px;box-shadow:var(--shadow);
+  padding:clamp(24px,5vw,44px);text-align:left;overflow-wrap:anywhere}
+.prose:has(.steps){max-width:980px}
+.prose>h1{text-align:center;margin:0 0 24px;font-size:clamp(1.8rem,4.5vw,2.4rem)}
+.prose h2{margin:28px 0 8px;font-size:1.25rem;text-align:left}
+.prose p,.prose li{line-height:1.7;color:var(--text-body)}
+.prose p{margin:0 0 14px}
+.prose ul{margin:0 0 14px;padding-left:22px}
+.prose .notice{margin:0 0 20px;line-height:1.7}
+.prose .steps{margin-bottom:20px}
+/* Entry / standalone cards centered, not full-width */
+.page>.card{width:100%;max-width:640px;margin-inline:auto}
+.page>.empty-state{width:100%;max-width:640px;margin-inline:auto}
+.before-start{width:100%}
+/* Home sections share the card width */
+.safety-list{max-width:880px}
+.safety-list>h2{text-align:center}
+.home-cards{width:100%}
+/* Footer: every block in the same centered column */
+.site-footer{padding-inline:max(var(--gutter),calc((100vw - var(--container))/2 + var(--gutter)))}
+.site-footer>*{max-width:880px;margin-inline:auto}
+.contact-support{margin-bottom:8px}
+.contact-support h2{text-align:center;margin-bottom:18px}
+.contact-live-chat{display:block;margin:4px auto 10px}
+.site-footer nav{justify-content:center;text-align:center}
+.site-footer>p{text-align:center;margin:6px auto 0}
+@media(max-width:640px){
+  :root{--gutter:16px}
+  .page{padding-top:20px;padding-bottom:40px}
+  .prose{border-radius:20px}
+  .header-nav{gap:20px}
+  .contact-live-chat{width:100%}
+}
+
+/* ==== Homepage polish: friendly, professional, easy on phone ==== */
+.home-hero{padding-top:clamp(8px,3vw,28px)}
+.home-logo{width:clamp(92px,22vw,118px);height:auto;margin:6px auto 4px}
+.home-hero h1{margin:8px auto 10px;line-height:1.12}
+.hero-sub{margin:0 auto 6px;font-size:clamp(1rem,2.6vw,1.12rem)}
+.home-cards{gap:18px;margin-top:26px}
+.home-cards .card{display:flex;flex-direction:column;height:100%;
+  padding:clamp(22px,4vw,30px);border-radius:24px}
+.home-cards h2{font-size:clamp(1.3rem,3.4vw,1.55rem);margin:0 0 8px}
+.home-cards p{margin:0;color:var(--text-body);line-height:1.6}
+.home-cards .pill-tags{margin:16px 0 20px}
+.home-cards .primary.big{margin-top:auto;min-height:56px;font-size:1.05rem}
+.safety-list{margin-top:34px;background:var(--bg-card);
+  border:1px solid var(--border-color);border-radius:24px;
+  box-shadow:var(--shadow);padding:clamp(22px,4vw,34px)}
+.safety-list>h2{margin:0 0 6px;font-size:clamp(1.45rem,3.6vw,1.9rem)}
+.safety-row{padding:18px 2px;gap:16px}
+.safety-row:last-child{padding-bottom:4px}
+.safety-row h3{font-size:1.05rem}
+.safety-row p{line-height:1.6}
+@media(max-width:640px){
+  .home-cards{margin-top:20px}
+  .pill-tags span{padding:7px 12px;font-size:.88rem}
+  .safety-list{margin-top:24px}
+  .safety-row{gap:12px;padding:16px 0}
+  .safety-icon{min-width:30px;font-size:1.3rem}
+}
+
+/* ==== Homepage one-screen (demo theme): no scroll, small rules/footer.
+   Scoped to home only — rest of site unchanged. ==== */
+.home-shell{min-height:100dvh}
+.home-shell .site-header{padding-top:8px;padding-bottom:8px}
+.home-shell .header-nav button{min-height:36px;font-size:.95rem}
+.home-shell .page{gap:14px;padding-top:10px;padding-bottom:14px;justify-content:center}
+.home-shell .home-hero{padding-top:0}
+.home-shell .home-logo{width:clamp(64px,14vw,88px);margin:0 auto 2px}
+.home-shell .home-hero h1{font-size:clamp(1.9rem,5.5vw,2.7rem);margin:4px auto 6px}
+.home-shell .hero-sub{font-size:1rem;margin-bottom:0}
+.home-shell .home-cards{margin-top:18px;gap:14px}
+.home-shell .home-cards .card{padding:20px 22px}
+.home-shell .home-cards .pill-tags{margin:12px 0 14px}
+.home-shell .home-cards .primary.big{min-height:50px}
+/* Rules: small, centered */
+.home-shell .safety-list{margin-top:16px;padding:16px 20px;text-align:center}
+.home-shell .safety-list>h2{font-size:1.15rem;margin:0 0 4px}
+.home-shell .safety-row{display:inline-flex;vertical-align:top;width:calc(50% - 12px);
+  margin:0 6px;padding:8px 4px;border-top:0;text-align:left;gap:8px}
+.home-shell .safety-icon{min-width:24px;font-size:1.05rem}
+.home-shell .safety-row h3{font-size:.9rem;margin:0}
+.home-shell .safety-row p{font-size:.82rem;line-height:1.45}
+@media(min-width:900px){.home-shell .safety-row{width:calc(25% - 14px)}}
+/* Footer on home: small centered links only */
+.home-shell .site-footer{padding-top:10px;padding-bottom:14px;text-align:center}
+.home-shell .contact-support{display:none}
+.home-shell .site-footer nav{justify-content:center;gap:4px 14px}
+.home-shell .footer-link{min-height:36px;padding:6px 4px;font-size:.9rem}
+.home-shell .site-footer>p{font-size:.8rem;margin-top:2px}
+@media(max-width:640px){
+  .home-shell .home-cards .card{padding:16px 18px}
+  .home-shell .home-cards h2{font-size:1.2rem}
+  .home-shell .pill-tags span{padding:5px 10px;font-size:.8rem}
+  .home-shell .safety-row p{display:none}
+  .home-shell .safety-row{align-items:center}
+}
+/* About page: centered lede, cards inherit .steps grid */
+.prose .about-lede{text-align:center;font-size:1.08rem;max-width:640px;margin:0 auto 24px}
+.prose .about-lede strong{color:var(--primary-accent)}

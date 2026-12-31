@@ -28,5 +28,3 @@ createRoot(document.getElementById('root')!).render(
     : <App />}</StrictMode>,
 )
 
-// redeploy: fix corrupted staging asset upload (2026-12-31)
-console.info("Scout Connect staging build 2026-12-31-fix1");

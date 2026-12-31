@@ -723,7 +723,7 @@ export default function Admin() {
               <p className="muted">Controls the Tawk.to support bubble for every visitor.
                 Off = hidden everywhere (email support still works).
                 On = small corner bubble on Home + Support only, never in chat.
-                Saved on the server; visitors pick it up within a minute.</p>
+                Saved on the server; every open device picks it up within 30 seconds (instantly on tab focus).</p>
               <label className="check">
                 <input type="checkbox" checked={liveSupportOn} disabled={busy}
                   onChange={(e) => void toggleLiveSupport(e.target.checked)} />

@@ -81,10 +81,18 @@ export function openTawkChat(): boolean {
 }
 
 /** Wire load/minimize callbacks so a late-loading widget obeys the route. */
+let tawkInitDone = false
 export function initTawkControl(apiUrl?: string) {
+  if (tawkInitDone) return
+  tawkInitDone = true
   void refreshLiveSupport(apiUrl)
-  // Pick up an admin on/off change without a reload.
-  window.setInterval(() => { void refreshLiveSupport(apiUrl) }, 60000)
+  // Pick up an admin on/off change on every open device without a
+  // reload: poll every 30s and refresh when the tab regains focus.
+  window.setInterval(() => { void refreshLiveSupport(apiUrl) }, 30000)
+  window.addEventListener('focus', () => { void refreshLiveSupport(apiUrl) })
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') void refreshLiveSupport(apiUrl)
+  })
   window.Tawk_API = window.Tawk_API || {}
   const prevOnLoad = window.Tawk_API.onLoad
   window.Tawk_API.onLoad = () => { prevOnLoad?.(); apply() }

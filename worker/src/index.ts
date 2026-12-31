@@ -152,7 +152,13 @@ function corsHeaders(req: Request, env: Env): Record<string, string> {
 function json(req: Request, env: Env, body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { 'content-type': 'application/json', ...corsHeaders(req, env) },
+    // API state (admin config, reports, stats) must never be cached by
+    // a browser/CDN: an admin change has to reach every device fresh.
+    headers: {
+      'content-type': 'application/json',
+      'cache-control': 'no-store',
+      ...corsHeaders(req, env),
+    },
   })
 }
 

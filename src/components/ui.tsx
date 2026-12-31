@@ -122,22 +122,39 @@ const CONTACTS = [
 
 export function Footer({ navigate }: { navigate: (path: string) => void }) {
   const links: Array<[string, string]> = [
-    ['/how-it-works', 'How It Works'], ['/safety', 'Safety'],
+    ['/about', 'About'], ['/how-it-works', 'How It Works'], ['/safety', 'Safety'],
     ['/guidelines', 'Community Guidelines'], ['/privacy', 'Privacy'],
     ['/terms', 'Terms'], ['/support', 'Support'], ['/contact', 'Contact'], ['/status', 'Status'],
   ]
   const [copied, setCopied] = useState<string | null>(null)
   const [socialLinks, setSocialLinks] = useState<Array<{label:string;url:string}>>([])
+  // Admin changes (social links, live support) are server-side in KV;
+  // poll + refresh on focus so every open device picks them up without
+  // a reload (within ~30s, instantly when the tab regains focus).
   useEffect(() => {
     if (!API_URL) return
     let live = true
-    fetch(`${API_URL}/api/public-config`).then((r) => r.json()).then((d) => {
-      if (live && Array.isArray(d.social_links)) {
-        setSocialLinks(d.social_links.filter((l: {url?:string}) =>
-          typeof l?.url === 'string' && l.url.startsWith('https://')))
-      }
-    }).catch(() => { /* footer simply shows no social links */ })
-    return () => { live = false }
+    const load = () => {
+      fetch(`${API_URL}/api/public-config`, { cache: 'no-store' })
+        .then((r) => r.json()).then((d) => {
+          if (live && Array.isArray(d.social_links)) {
+            setSocialLinks(d.social_links.filter((l: {url?:string}) =>
+              typeof l?.url === 'string' && l.url.startsWith('https://')))
+          }
+        }).catch(() => { /* footer simply shows no social links */ })
+    }
+    load()
+    const id = window.setInterval(load, 30000)
+    const onFocus = () => load()
+    const onVisible = () => { if (document.visibilityState === 'visible') load() }
+    window.addEventListener('focus', onFocus)
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      live = false
+      window.clearInterval(id)
+      window.removeEventListener('focus', onFocus)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
   }, [])
   const timer = useRef<number | undefined>(undefined)
   useEffect(() => () => window.clearTimeout(timer.current), [])
@@ -192,7 +209,7 @@ export function Footer({ navigate }: { navigate: (path: string) => void }) {
           <button key={path} type="button" className="footer-link" onClick={() => navigate(path)}>{label}</button>
         ))}
       </nav>
-      <p className="muted small">© 2026 Scout Connect · Two Strangers. One Scout Connection.</p>
+      <p className="muted small">© 2026 Scout Connect · Strangers Today. Scouts Forever.</p>
     </footer>
   )
 }

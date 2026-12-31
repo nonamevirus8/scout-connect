@@ -59,11 +59,45 @@ function useRoute() {
 }
 
 const PAGES: Record<string, { title: string; body: React.ReactNode }> = {
+  '/about': { title: 'About Scout Connect', body: <>
+    <p className="about-lede"><strong>Strangers Today. Scouts Forever.</strong>{' '}
+      Scout Connect is a simple, anonymous place for Scouts and Rovers to meet,
+      talk and make new connections — no account, no public profile, no real
+      name needed.</p>
+    <div className="steps">
+      <Card><h3>Meet a Scout</h3><p>Random anonymous 1:1 chat for Rovers aged
+        18–25. You are matched with one new Scout for a private conversation,
+        and you can skip, report, block or end at any time.</p></Card>
+      <Card><h3>Campfire Circle</h3><p>A small private group of exactly five
+        Scouts sharing an adda. AI moderation checks Circle messages before
+        they are sent, and a report puts a member on hold until admin review.</p></Card>
+      <Card><h3>Anonymous by design</h3><p>An anonymous pseudonym is generated
+        for you automatically. Chat messages are never stored, counters are
+        real or shown as unavailable, and there are no fake people.</p></Card>
+    </div>
+    <h2>Why we built it</h2>
+    <p>Scouting connects people across troops, districts and countries, but
+      meeting a new Scout online should still feel safe and simple. Scout
+      Connect keeps the first step small: pick how you want to meet, confirm
+      the rules, pass one quick check, and start chatting in seconds.</p>
+    <h2>Safety first</h2>
+    <p>Pools never cross, personal details stay out of chat, and Report /
+      Block / End are available in every conversation. Read our{' '}
+      <a href="/safety">Safety</a> page and{' '}
+      <a href="/guidelines">Community Guidelines</a> before you join, and see{' '}
+      <a href="/privacy">Privacy</a> for exactly what is — and is not — stored.</p>
+    <h2>Talk to us</h2>
+    <p>Customer Support &amp; Help Desk:{' '}
+      <a href={`mailto:${SUPPORT_EMAIL}`}>{SUPPORT_EMAIL}</a><br />
+      Official &amp; Team Inquiries:{' '}
+      <a href={`mailto:${TEAM_EMAIL}`}>{TEAM_EMAIL}</a></p>
+    <Notice kind="info">Two Strangers. One Scout Connection.</Notice>
+  </> },
   '/how-it-works': { title: 'How It Works', body: <>
     <div className="steps">
       <Card><h3>1. Pick your country</h3><p>Rovers (18–25) join anonymously — no name, no code to type. There is no public profile.</p></Card>
       <Card><h3>2. Confirm &amp; accept</h3><p>Confirm you are 18+ and accept the Community Guidelines. An anonymous pseudonym is generated for you automatically.</p></Card>
-      <Card><h3>3. Chat anonymously</h3><p>Timed 1:1 chats with another Rover. Report, block or end at any time. Messages are never stored.</p></Card>
+      <Card><h3>3. Chat anonymously</h3><p>Meet a Scout 1:1, or join a Campfire Circle of exactly five. Report, block or end at any time. Messages are never stored.</p></Card>
     </div>
     <Notice>Scout Circle: exactly five members per group, private group conversation, no DMs inside the group. AI moderation (rules + Workers AI) checks Circle messages before sending; a Circle report puts a member on hold. Scout Strangers 1:1 is separate and stays.</Notice>
   </> },
@@ -117,8 +151,8 @@ const PAGES: Record<string, { title: string; body: React.ReactNode }> = {
     <p>For urgent safety concerns, contact a guardian or local emergency services.</p>
   </> },
   '/status': { title: 'Status', body: <>
-    <p>Live service status is not published yet, so we show no uptime figure rather than invent one.</p>
-    <p>Backend configured in this build: <strong>{backendConnected ? 'yes' : 'no'}</strong>. Scout Strangers 1:1: <strong>on (staging)</strong>. Scout Circle: <strong>on (staging)</strong> — exactly five per group, AI controller (Circle only); owner decisions 2026-12-31.</p>
+    <p>Meet a Scout (1:1) and Campfire Circle (exactly five per group, AI-moderated) are live. We show no uptime figure rather than invent one.</p>
+    <p>Backend configured in this build: <strong>{backendConnected ? 'yes' : 'no'}</strong>. Online counters are real or shown as unavailable — never faked.</p>
   </> },
 }
 
@@ -243,7 +277,7 @@ export default function App() {
   }
 
   const shell = (body: React.ReactNode, chat = false) => (
-    <div className="shell">
+    <div className={path === '/' && !chat ? 'shell home-shell' : 'shell'}>
       {!chat && <Header theme={theme} onToggleTheme={toggleTheme} navigate={navigate} />}
       <main className={chat ? 'page chat-page' : 'page'}>{body}</main>
       {!chat && <Footer navigate={navigate} />}
@@ -272,11 +306,11 @@ export default function App() {
 
   if (path === '/scout' || path === '/scout-circle') {
     return shell(<>
-      <section className="hero"><h1>Scout Circle</h1>
+      <section className="hero"><h1>Campfire Circle</h1>
         <p className="hero-sub">Join a small group and share an adda — exactly five
           members in each group, private group conversation, no DMs inside the group.</p></section>
       <Card label="Scout Circle entry">
-        <h2>Join Scout Circle</h2>
+        <h2>Join Campfire Circle</h2>
         <Notice><strong>Scout Circle is on.</strong> Exactly five members per group,
           AI moderation checks messages before sending, a report puts a member on hold
           until admin review. No DMs inside the group. AI control is Circle-only; Scout Strangers 1:1 stays separate.</Notice>
@@ -298,7 +332,7 @@ export default function App() {
               Terms &amp; Conditions</button>.</>}
             checked={privacyTerms} onChange={(e) => setPrivacyTerms(e.target.checked)} />
           <Button type="submit" className="big" disabled={verifying || !AI_MODERATION_ENABLED} aria-busy={verifying}>
-            {verifying ? 'Joining…' : 'Join a group →'}
+            {verifying ? 'Joining…' : 'Campfire Circle →'}
           </Button>
         </form>
       </Card>
@@ -309,11 +343,11 @@ export default function App() {
   if (path === '/rover' || path === '/scout-strangers') {
     return shell(<>
       <section className="hero">
-        <h1>Scout Strangers</h1>
+        <h1>Meet a Scout</h1>
         <p className="hero-sub">Meet one new Scout for a private conversation. Random anonymous 1:1 matching, Rovers aged 18–25.</p>
       </section>
       <Card label="Scout Strangers entry">
-        <h2>Join Scout Strangers</h2>
+        <h2>Start anonymous chat</h2>
         {!backendConnected && <Notice><strong>Backend not connected.</strong>{' '}
           The chat backend is not connected here yet, so entry is paused — nothing was submitted.</Notice>}
         {entryError && <Notice kind="error">{entryError}</Notice>}
@@ -334,7 +368,7 @@ export default function App() {
               Terms &amp; Conditions</button>.</>}
             checked={privacyTerms} onChange={(e) => setPrivacyTerms(e.target.checked)} />
           <Button type="submit" className="big" disabled={verifying} aria-busy={verifying}>
-            {verifying ? 'Joining…' : 'Start chatting →'}
+            {verifying ? 'Joining…' : 'Meet a Scout →'}
           </Button>
         </form>
         <p className="muted small">Auto-generated anonymous pseudonym — no name or code needed.
@@ -391,7 +425,7 @@ export default function App() {
   return shell(<>
     <section className="hero home-hero">
       <img className="home-logo brand-logo" src="/logo.png" alt="" width="132" height="132" aria-hidden="true" />
-      <h1>Meet Scouts.<br /><span className="accent-text">Make connections.</span></h1>
+      <h1>Strangers Today.<br /><span className="accent-text">Scouts Forever.</span></h1>
       <p className="hero-sub">Two Strangers. One Scout Connection.</p>
       {jamboree.on && <p className="jamboree-banner" role="status">Jamboree Mode is on
         {jamboree.tag ? ` — event: ${jamboree.tag}` : ''}.</p>}
@@ -405,7 +439,7 @@ export default function App() {
           <div className="pill-tags">
             <span>Anonymous matching</span><span>One-to-one</span><span>Skip anytime</span>
           </div>
-          <Button className="big start-btn" onClick={() => navigate('/scout-strangers')}>Start chatting →</Button>
+          <Button className="big start-btn" onClick={() => navigate('/scout-strangers')}>Meet a Scout →</Button>
         </Card>
         {SCOUT_CIRCLE_ENABLED && (
         <Card label="Scout Circle">
@@ -414,7 +448,7 @@ export default function App() {
           <div className="pill-tags">
             <span>Five members</span><span>Group chat only</span>
           </div>
-          <Button className="big circle-btn" onClick={() => navigate('/scout-circle')}>Join a group →</Button>
+          <Button className="big circle-btn" onClick={() => navigate('/scout-circle')}>Campfire Circle →</Button>
           {!AI_MODERATION_ENABLED && <p className="muted small">AI moderation not integrated yet — Circle is gated, never faked.</p>}
         </Card>)}
       </div>
