@@ -14,6 +14,16 @@ export const supabase: SupabaseClient | null =
     : null
 
 export const backendConnected = supabase !== null
+/** Private Realtime channels (Supabase Realtime Authorization).
+ * Enable ONLY after: (1) migrations 20261231_realtime_private.sql and
+ * 20261231_link_auth_user.sql run on staging with anonymous sign-ins
+ * enabled (src/lib/realtimeAuth.ts links auth.uid() to the member;
+ * device-token alone is not an Auth user), (2) two-session authorization
+ * tests pass. Note: with a session present, RPCs run as 'authenticated',
+ * so staging must confirm every RPC used is granted to that role.
+ * Default false so production chat is never broken by this flag. */
+export const REALTIME_PRIVATE =
+  (import.meta.env.VITE_REALTIME_PRIVATE as string | undefined) === 'true'
 export const API_URL = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/+$/, '')
 
 export type Pool = 'scout' | 'rover'

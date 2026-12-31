@@ -33,7 +33,7 @@ bubbles, reactions, Next Stranger/End Chat/Report/Block.
 | | Rover pool (18–25) | Scout pool (under 18) |
 |---|---|---|
 | Entry | Invite code + 18+ confirmation + terms | Troop-leader roster code only, guardian/leader notice, no open signup |
-| Chat | 1:1 anonymous random, 12-min timer | Supervised group icebreaker room (4–8 Scouts) |
+| Chat | 1:1 anonymous random, 12-min timer | Supervised group icebreaker room (5–10 Scouts) |
 | Moderator | — | Verified adult leader required in every room, always |
 | Friends/DM | Friend request after 5 min, persistent room | None in v1, no 1:1 side-channel |
 

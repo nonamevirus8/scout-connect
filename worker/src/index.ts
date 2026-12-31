@@ -16,7 +16,8 @@
 //   GET  /api/admin/rooms        -> { rooms_without_moderator, rooms }
 //   POST /api/admin/strike       { report_id } strike + resolve
 //   POST /api/admin/strike-only  { report_id } strike, keep open
-//   POST /api/admin/resolve      { report_id }
+//   POST /api/admin/resolve      { report_id } (also ends Scout hold)
+//   POST /api/admin/release-hold { report_id } end Scout hold, keep report open
 //   GET  /api/admin/config       Jamboree mode state
 //   POST /api/admin/config       { jamboree_mode, event_tag }
 //   POST /api/admin/leaderboard/refresh   manual weekly-refresh trigger
@@ -24,11 +25,21 @@
 //   POST /api/admin/moderators/set        { member_id, is_moderator }
 //   POST /api/admin/rooms/create          { moderator_id, title, unit_code }
 //   POST /api/admin/rooms/close           { room_id }
+//   POST /api/moderate           device-token checked message check:
+//                                rules first, then Workers AI llama-guard
+//                                (free tier); quota/unavailable -> rules
+//                                fallback with honest ai_status
+//   GET  /api/admin/ai-moderation  AI status + recent moderation events
 //   GET  /api/health                      configured booleans (no secrets)
 // Admin routes require the x-admin-key header (constant-time compared).
 // Cron (wrangler.toml): Mondays 00:05 UTC refresh_unit_leaderboard().
 
+import { AI_MODEL, decide, parseGuard, ruleCheck } from './moderation'
+
+interface AiBinding { run(model: string, input: unknown): Promise<unknown> }
+
 interface Env {
+  AI?: AiBinding
   SUPABASE_URL: string
   SUPABASE_SERVICE_ROLE_KEY: string
   TURNSTILE_SECRET_KEY: string
@@ -64,8 +75,30 @@ const CATEGORY_MAP: Record<string, string> = {
 }
 
 // ------------------------------------------------------------------ CORS
-// ALLOWED_ORIGIN is echoed only when the request Origin matches it
-// exactly. Unset = '*' (local dev only; set it in production).
+// ALLOWED_ORIGIN is a comma-separated list of exact origins, echoed
+// only when the request Origin matches. An entry may use a single
+// leading "*." host wildcard (e.g. "https://*.scout-connect.pages.dev"
+// for Pages preview deployments, whose hash/branch subdomains change);
+// it matches subdomains only, never the bare domain or a lookalike
+// suffix. Unset = '*' (local dev only; set it in production).
+function originAllowed(origin: string, allowed: string): boolean {
+  return allowed.split(',').some((entryRaw) => {
+    const entry = entryRaw.trim()
+    if (!entry) return false
+    if (origin === entry) return true
+    const wild = entry.match(/^(https?):\/\/\*\.(.+)$/)
+    if (!wild) return false
+    try {
+      const u = new URL(origin)
+      return u.protocol === `${wild[1]}:` &&
+        u.hostname.endsWith(`.${wild[2]}`) &&
+        u.hostname.length > wild[2].length + 1
+    } catch {
+      return false
+    }
+  })
+}
+
 function corsHeaders(req: Request, env: Env): Record<string, string> {
   const origin = req.headers.get('origin')
   const allowed = env.ALLOWED_ORIGIN?.trim()
@@ -76,7 +109,9 @@ function corsHeaders(req: Request, env: Env): Record<string, string> {
     vary: 'Origin',
   }
   if (!allowed) headers['access-control-allow-origin'] = '*'
-  else if (origin && origin === allowed) headers['access-control-allow-origin'] = origin
+  else if (origin && originAllowed(origin, allowed)) {
+    headers['access-control-allow-origin'] = origin
+  }
   return headers
 }
 
@@ -228,7 +263,10 @@ async function handleReport(req: Request, env: Env): Promise<Response> {
     return fail(req, env, 'Reporter does not match this device.', 403)
   }
   const claimedPool = str(body.pool)
-  if (claimedPool && claimedPool !== reporter.pool) {
+  // Scout room reports are pool=scout even when the one roster leader
+  // (an adult rover moderator) is the reporter.
+  const reportPool: Pool = roomId ? 'scout' : reporter.pool
+  if (claimedPool && claimedPool !== reportPool) {
     return fail(req, env, 'You can only report within your own pool.', 403)
   }
 
@@ -318,7 +356,7 @@ async function handleReport(req: Request, env: Env): Promise<Response> {
       prefer: 'return=minimal',
     },
     body: JSON.stringify({
-      pool: reporter.pool,
+      pool: reportPool,
       match_id: matchId,
       room_id: roomId,
       reporter_id: reporter.id,
@@ -344,7 +382,83 @@ async function handleReport(req: Request, env: Env): Promise<Response> {
       status,
     )
   }
-  return json(req, env, { ok: true })
+  // Scout Circle: the DB trigger (migration 20261230) puts the reported
+  // member on hold until moderator/admin review; tell the client so it
+  // can hold them in-room immediately.
+  return json(req, env, { ok: true, hold_applied: reportPool === 'scout' })
+}
+
+
+// ------------------------------------------------------------- moderation
+const modRate = new Map<string, number[]>()
+async function handleModerate(req: Request, env: Env): Promise<Response> {
+  const body = await readJson(req)
+  const device = req.headers.get('x-device-token') ?? ''
+  if (!UUID_RE.test(device)) return fail(req, env, 'Missing device token.', 401)
+  const text = str(body.text)?.slice(0, 2000)
+  if (!text) return fail(req, env, 'Message text is required.', 400)
+  const members = await restGet<MemberRow>(
+    env,
+    `members?device_token=eq.${encodeURIComponent(device)}` +
+      `&select=id,pool,pseudonym,banned_at,is_moderator&limit=1`,
+  )
+  const member = members[0]
+  if (!member) return fail(req, env, 'Unknown member. Please enter again.', 403)
+  if (member.banned_at) return fail(req, env, 'This member is restricted.', 403)
+  // 30 checks/minute/member: protects the free AI neuron budget.
+  const now = Date.now()
+  const hits = (modRate.get(member.id) ?? []).filter((t) => now - t < 60000)
+  if (hits.length >= 30) return fail(req, env, 'Sending too fast. Please wait a moment.', 429)
+  hits.push(now); modRate.set(member.id, hits)
+
+  const rule = ruleCheck(text)
+  let guard = null as ReturnType<typeof parseGuard>
+  let aiStatus: 'active' | 'unavailable' | 'quota_or_error' | 'skipped_rule_severe' =
+    env.AI ? 'active' : 'unavailable'
+  if (env.AI && !rule?.severe) {
+    try {
+      const out = await env.AI.run(AI_MODEL, {
+        messages: [{ role: 'user', content: text }],
+        max_tokens: 32, temperature: 0,
+      })
+      guard = parseGuard(out)
+      if (!guard) aiStatus = 'quota_or_error'
+    } catch { aiStatus = 'quota_or_error' } // free quota exhausted etc.
+  } else if (rule?.severe) aiStatus = 'skipped_rule_severe'
+
+  // Prior offences (24h) for warn->block->hold escalation; table comes
+  // from migration 20261230_circle_ai_admin.sql (staging). Missing
+  // table = 0 priors + event_recorded:false, never a fake record.
+  let priors = 0
+  try {
+    const since = new Date(now - 86400000).toISOString()
+    const rows = await restGet<{ id: string }>(env,
+      `moderation_events?member_id=eq.${member.id}&action=in.(warn,block,hold)` +
+      `&created_at=gte.${since}&select=id`)
+    priors = rows.length
+  } catch { /* not migrated yet */ }
+
+  const d = decide(rule, guard, priors)
+  let recorded = false
+  if (d.action !== 'allow') {
+    try {
+      const ins = await fetch(`${env.SUPABASE_URL}/rest/v1/moderation_events`, {
+        method: 'POST',
+        headers: { ...serviceHeaders(env), 'content-type': 'application/json', prefer: 'return=minimal' },
+        body: JSON.stringify({
+          source: d.source === 'rules' ? 'rules' : 'ai',
+          category: d.category, member_id: member.id,
+          group_id: str(body.group_id) && UUID_RE.test(str(body.group_id)!) ? str(body.group_id) : null,
+          action: d.action, reason: d.reason,
+        }),
+      })
+      recorded = ins.ok
+    } catch { recorded = false }
+  }
+  return json(req, env, {
+    ok: true, action: d.action, category: d.category, reason: d.reason,
+    ai_status: aiStatus, model: env.AI ? AI_MODEL : null, event_recorded: recorded,
+  })
 }
 
 // ----------------------------------------------------------------- admin
@@ -364,6 +478,21 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
       rpc(env, 'admin_rooms_without_moderator', {}),
     ])
     return json(req, env, { ok: true, reports, daily, rooms_without_moderator: rooms })
+  }
+  if (path === '/api/admin/ai-moderation' && req.method === 'GET') {
+    let events: unknown = null
+    try {
+      events = await restGet(env,
+        'moderation_events?select=id,source,category,action,reason,review_status,created_at' +
+        '&order=created_at.desc&limit=50')
+    } catch { events = null } // migration not run yet: honest null
+    return json(req, env, {
+      ok: true,
+      ai_binding: Boolean(env.AI),
+      model: env.AI ? AI_MODEL : null,
+      free_tier: 'Workers AI 10,000 neurons/day; rules fallback on quota',
+      events, events_table_migrated: events !== null,
+    })
   }
   if (path === '/api/admin/daily' && req.method === 'GET') {
     const days = Math.min(Math.max(Number(url.searchParams.get('days') ?? 7) || 7, 1), 90)
@@ -452,6 +581,9 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
   if (path === '/api/admin/resolve') {
     return json(req, env, await rpc(env, 'admin_resolve_report', { p_report_id: reportId }))
   }
+  if (path === '/api/admin/release-hold') {
+    return json(req, env, await rpc(env, 'admin_release_hold', { p_report_id: reportId }))
+  }
   return fail(req, env, 'Not found', 404)
 }
 
@@ -470,6 +602,8 @@ export default {
           service_role_key: secretReady(env.SUPABASE_SERVICE_ROLE_KEY),
           turnstile_secret: secretReady(env.TURNSTILE_SECRET_KEY),
           admin_key: secretReady(env.ADMIN_KEY),
+          ai_binding: Boolean(env.AI),
+          ai_model: env.AI ? AI_MODEL : null,
           report_admin_ready: Boolean(env.SUPABASE_URL) &&
             secretReady(env.SUPABASE_SERVICE_ROLE_KEY) &&
             secretReady(env.TURNSTILE_SECRET_KEY) &&
@@ -479,12 +613,15 @@ export default {
       if (!env.SUPABASE_URL) {
         return fail(req, env, 'Worker is not configured yet.', 503)
       }
+      // /api/moderate also needs the service role: it resolves the
+      // member from the device token before any rule/AI check.
       if ((url.pathname === '/api/report' ||
+           url.pathname === '/api/moderate' ||
            url.pathname.startsWith('/api/admin/')) &&
           !secretReady(env.SUPABASE_SERVICE_ROLE_KEY)) {
         return fail(
           req, env,
-          'Report/admin backend secret is not configured yet. ' +
+          'Backend secret is not configured yet. ' +
             'Set SUPABASE_SERVICE_ROLE_KEY as a Worker secret.',
           503,
         )
@@ -500,6 +637,9 @@ export default {
         return ok
           ? json(req, env, { ok: true })
           : fail(req, env, 'Bot check failed. Please try the verification again.', 403)
+      }
+      if (url.pathname === '/api/moderate' && req.method === 'POST') {
+        return await handleModerate(req, env)
       }
       if (url.pathname === '/api/report' && req.method === 'POST') {
         return await handleReport(req, env)

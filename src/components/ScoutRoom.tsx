@@ -1,13 +1,22 @@
 import { useEffect, useRef, useState } from 'react'
 import Turnstile, { turnstileConfigured, verifyTurnstileToken } from './Turnstile'
 import { ReportDialog } from './RoverChat'
+import { AI_MODERATION_ENABLED, REPLACEMENT_CONSENT_POLICY, SCOUT_GROUP_MAX, SCOUT_GROUP_MIN, SCOUT_REPORT_HOLD_ENABLED } from '../lib/flags'
+import { moderateMessage } from '../lib/moderationClient'
 import {
-  errorMessage, isBannedError, parseIcebreaker, parseScoutRoom, supabase,
+  REALTIME_PRIVATE, errorMessage, isBannedError, parseIcebreaker, parseScoutRoom, supabase,
   type Member, type ScoutRoomInfo,
 } from '../lib/supabase'
 
-/* Scout pool: leader-mediated, moderated GROUP icebreaker rooms only.
- * There is deliberately no 1:1 chat, no friend request and no DM UI here. */
+/* Scout Circle: ONE roster leader supervises a group adda of 5-10
+ * stranger Scouts. No 1:1 chat, no friend request, no DM UI here.
+ * Report (bad comment / rules break) -> reported member ON HOLD:
+ * composer disabled + their new messages dropped, until the roster
+ * leader (moderator) releases after review or an admin resolves the
+ * report. Staging broadcast enforces this in-room immediately; the
+ * migration in supabase/migrations/20261230_scout_circle_hold.sql is
+ * the server-side enforcement (hold columns + report trigger +
+ * capacity 10) and must run on staging before pilot. */
 
 interface Participant { key: string; pseudonym: string; country: string; role: string }
 interface RoomMsg { id: string; senderKey: string; pseudonym: string; text: string; mine: boolean; at: number }
@@ -30,11 +39,17 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
   const [messages, setMessages] = useState<RoomMsg[]>([])
   const [draft, setDraft] = useState('')
   const [icebreaker, setIcebreaker] = useState<string | null>(null)
+  const [replacementPrompt, setReplacementPrompt] = useState(false)
+  const [replacementVote, setReplacementVote] = useState<'yes'|'no'|null>(null)
+  const prevKeys = useRef<Set<string>>(new Set())
   const [blocked, setBlocked] = useState<Set<string>>(new Set())
-  const [reportTarget, setReportTarget] = useState<string | null>(null)
+  const [reportTarget, setReportTarget] = useState<Participant | null>(null)
+  const [held, setHeld] = useState<Set<string>>(new Set())
   const chan = useRef<ReturnType<NonNullable<typeof supabase>['channel']> | null>(null)
   const myKey = useRef(`${member.id}-${crypto.randomUUID().slice(0, 8)}`)
   const bottomRef = useRef<HTMLDivElement>(null)
+  const heldRef = useRef<Set<string>>(new Set())
+  heldRef.current = held
 
   const isModerator = mode === 'moderator'
   // Server-authoritative only: moderator heartbeat freshness from
@@ -73,13 +88,14 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
   /* Room channel: broadcast messages + presence for member count / moderator. */
   useEffect(() => {
     if (!room || !supabase) return
-    setMessages([]); setParticipants([]); setBlocked(new Set())
+    setMessages([]); setParticipants([]); setBlocked(new Set()); setHeld(new Set())
     const ch = supabase.channel(`room:${room.roomId}`, {
-      config: { broadcast: { self: false }, presence: { key: myKey.current } },
+      config: { private: REALTIME_PRIVATE, broadcast: { self: false }, presence: { key: myKey.current } },
     })
     chan.current = ch
     ch.on('broadcast', { event: 'msg' }, ({ payload }) => {
       const p = payload as { id?: string; senderKey?: string; pseudonym?: string; text?: string }
+      if (p.senderKey && heldRef.current.has(p.senderKey)) return // on hold: cannot chat
       if (typeof p.text === 'string' && p.text) {
         setMessages((m) => [...m, {
           id: p.id ?? crypto.randomUUID(),
@@ -91,6 +107,14 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
         }])
       }
     })
+      .on('broadcast', { event: 'hold' }, ({ payload }) => {
+        const p = payload as { targetKey?: string }
+        if (p.targetKey) setHeld((h) => new Set(h).add(p.targetKey as string))
+      })
+      .on('broadcast', { event: 'release-hold' }, ({ payload }) => {
+        const p = payload as { targetKey?: string }
+        if (p.targetKey) setHeld((h) => { const n = new Set(h); n.delete(p.targetKey as string); return n })
+      })
       .on('presence', { event: 'sync' }, () => {
         const state = ch.presenceState() as Record<string, Array<Record<string, unknown>>>
         const list: Participant[] = []
@@ -175,9 +199,42 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
     onBack()
   }
 
-  function send() {
+  const scoutCount = participants.length > 0
+    ? participants.filter((p) => !/moderator|leader/i.test(p.role)).length
+    : (room?.memberCount ?? 0)
+  const groupForming = scoutCount < SCOUT_GROUP_MIN
+  const groupFull = scoutCount >= SCOUT_GROUP_MAX
+  const iAmHeld = SCOUT_REPORT_HOLD_ENABLED && held.has(myKey.current)
+  // Adda chat opens at 5 stranger Scouts; the roster leader may always
+  // guide the group. Hold blocks everyone, leader included.
+  const canSend = moderatorHere && room?.active !== false && !iAmHeld
+    && (isModerator || !groupForming)
+
+  function applyHold(target: Participant) {
+    if (!SCOUT_REPORT_HOLD_ENABLED) return
+    setHeld((h) => new Set(h).add(target.key))
+    void chan.current?.send({ type: 'broadcast', event: 'hold',
+      payload: { targetKey: target.key, pseudonym: target.pseudonym } })
+  }
+  function releaseHold(target: Participant) {
+    setHeld((h) => { const n = new Set(h); n.delete(target.key); return n })
+    void chan.current?.send({ type: 'broadcast', event: 'release-hold',
+      payload: { targetKey: target.key } })
+  }
+
+  const [modNotice, setModNotice] = useState<string | null>(null)
+  async function send() {
     const text = draft.trim()
-    if (!text || !room || !moderatorHere || room.active === false) return
+    if (!text || !room || !canSend) return
+    // AI moderation validates BEFORE broadcast (rules + Workers AI).
+    const mod = await moderateMessage(text)
+    if (mod.action !== 'allow') {
+      setModNotice(mod.reason ?? 'This message was not sent.')
+      if (mod.action === 'hold') setHeld((h) => new Set(h).add(myKey.current))
+      return
+    }
+    setModNotice(mod.aiStatus.startsWith('unavailable')
+      ? 'AI moderation unavailable right now — basic safety rules applied.' : null)
     const msg: RoomMsg = {
       id: crypto.randomUUID(), senderKey: myKey.current,
       pseudonym: member.pseudonym, text: text.slice(0, 2000), mine: true, at: Date.now(),
@@ -212,19 +269,22 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
         {isModerator ? (
           <p className="muted">You are a flagged adult <strong>moderator</strong> ({member.pseudonym}).
             Opening a room starts your server heartbeat; Scouts can only join while it stays
-            fresh. Keep this tab open, supervise the group, and close the room when you leave.
-            No private messages exist in Scout rooms.</p>
+            fresh. You are the one roster leader for a group adda of {SCOUT_GROUP_MIN}–{SCOUT_GROUP_MAX}
+            stranger Scouts. Keep this tab open, supervise the group, review any report
+            hold, and close the room when you leave. No private messages exist in Scout rooms.</p>
         ) : (
         <p className="muted">You are in the <strong>Scout pool</strong> as{' '}
-          <strong>{member.pseudonym}</strong> ({member.country}). Scouts meet only in
-          leader-mediated, moderated <strong>group</strong> rooms — there is no 1:1 chat,
-          no friend requests and no private messages in this pool, and you are never
-          matched with the Rover (18–25) pool.</p>
+          <strong>{member.pseudonym}</strong> ({member.country}). Scout Circle is a
+          <strong> group adda</strong>: one roster leader supervises {SCOUT_GROUP_MIN}–{SCOUT_GROUP_MAX}
+          stranger Scouts — no 1:1 chat, no friend requests, no private messages, and
+          never matched with the Rover (18–25) pool. A bad comment or rules break can
+          be reported; the reported member goes <strong>on hold</strong> and cannot chat
+          until moderator/admin review.</p>
         )}
         {error && <p className="notice error" role="alert">{error}</p>}
         {noRoom && (
           <p className="notice" role="alert">
-            No moderated room is open right now. Rooms only open when a leader/moderator
+            No group adda is open right now. Groups only open when the roster leader
             is present, so please check back later or ask your leader when the next
             session is. We will not put you in an unmoderated room.
           </p>
@@ -233,7 +293,7 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
         <button type="button" className="primary big" disabled={!token || joining || !turnstileConfigured}
           onClick={() => void join()}>
           {joining ? (isModerator ? 'Opening…' : 'Joining…')
-            : isModerator ? 'Open my moderated room' : 'Join an Icebreaker Room'}
+            : isModerator ? 'Open my group adda' : 'Join a group adda'}
         </button>
         <p className="muted small">Use your pseudonym only. Never share your real name, school,
           address, photos or contact details — in the room or anywhere else.</p>
@@ -241,8 +301,13 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
     )
   }
 
+  useEffect(() => {
+    const keys = new Set(participants.map((p) => p.key))
+    const left = [...prevKeys.current].some((k) => !keys.has(k) && k !== myKey.current)
+    if (left && participants.length > 0) { setReplacementPrompt(true); setReplacementVote(null) }
+    if (keys.size) prevKeys.current = keys
+  }, [participants])
   const visible = messages.filter((m) => !blocked.has(m.senderKey))
-  const memberCount = participants.length > 0 ? participants.length : room.memberCount
 
   return (
     <section className="chat-shell" aria-labelledby="scout-room-title">
@@ -250,8 +315,8 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
         <div>
           <h2 id="scout-room-title">{room.title ?? 'Icebreaker Room'}</h2>
           <p className="muted small">
-            Scout pool · group room{memberCount !== null && memberCount !== undefined
-              ? ` · ${memberCount} member${memberCount === 1 ? '' : 's'} here` : ''}
+            Scout Circle · group adda · {scoutCount}/{SCOUT_GROUP_MAX} stranger Scouts
+            {' '}· 1 roster leader{groupFull ? ' · group full' : ''}
           </p>
         </div>
         <div className="row tight">
@@ -275,7 +340,29 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
           personal — leave and tell your leader or guardian if anything feels wrong.</p>
       )}
 
+{iAmHeld && (
+        <p className="notice error" role="alert">⏸ You are <strong>on hold</strong> after a
+          report. You cannot chat until the roster leader / moderator or an admin reviews
+          it. Please wait quietly — leaving and rejoining does not remove the hold.</p>
+      )}
+      {!isModerator && groupForming && !iAmHeld && (
+        <p className="notice" role="status">Group forming — {scoutCount}/{SCOUT_GROUP_MIN}
+          stranger Scouts here. Adda chat opens when {SCOUT_GROUP_MIN} Scouts have joined
+          (group size {SCOUT_GROUP_MIN}–{SCOUT_GROUP_MAX}, one roster leader supervising).</p>
+      )}
       {icebreaker && <p className="icebreaker-pill">Icebreaker: {icebreaker}</p>}
+      <p className="notice" role="status">AI safety status: {AI_MODERATION_ENABLED ? 'rules + Workers AI llama-guard check messages before sending' : 'not integrated yet — human admin review only, no fake AI'}.</p>
+      {replacementPrompt && (
+        <div className="notice" role="alertdialog" aria-label="Member replacement">
+          <h3>Someone has left your group.</h3><p>Would you like to meet someone new?</p>
+          {replacementVote ? <p>Your vote: {replacementVote === 'yes' ? 'Yes, add someone' : 'No, keep our group'}.
+            Consent policy is {REPLACEMENT_CONSENT_POLICY ?? 'not finalized (configurable)'}, so nobody is added automatically.</p> : (
+          <div className="row">
+            <button type="button" className="primary" onClick={() => { setReplacementVote('yes'); void chan.current?.send({type:'broadcast',event:'replacement-vote',payload:{vote:'yes'}}) }}>Yes, add someone</button>
+            <button type="button" className="ghost" onClick={() => { setReplacementVote('no'); void chan.current?.send({type:'broadcast',event:'replacement-vote',payload:{vote:'no'}}) }}>No, keep our group</button>
+          </div>)}
+          <button type="button" className="ghost small" onClick={() => setReplacementPrompt(false)}>Dismiss</button>
+        </div>)}
 
       <h3>Who is here</h3>
       {participants.length === 0 ? (
@@ -292,6 +379,7 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
                   {p.country ? ` · ${p.country}` : ''}
                   {/moderator|leader/i.test(p.role) ? ' · 🛡 Moderator' : ''}
                   {isMe ? ' · you' : ''}{isBlocked ? ' · blocked (hidden for you)' : ''}
+                  {held.has(p.key) ? ' · ⏸ on hold (cannot chat, under review)' : ''}
                 </span>
                 {!isMe && (
                   <span className="row tight">
@@ -299,7 +387,11 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
                       {isBlocked ? 'Unblock' : 'Block'}
                     </button>
                     <button type="button" className="ghost small"
-                      onClick={() => setReportTarget(p.pseudonym)}>Report</button>
+                      onClick={() => setReportTarget(p)}>Report</button>
+                    {isModerator && held.has(p.key) && (
+                      <button type="button" className="ghost small"
+                        onClick={() => releaseHold(p)}>Release hold (reviewed)</button>
+                    )}
                   </span>
                 )}
               </li>
@@ -308,7 +400,8 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
         </ul>
       )}
       <p className="muted small">Blocking hides that person’s messages on your device only.
-        Reporting sends the concern to an admin for review — you can do both.</p>
+        Reporting a bad comment / rules break puts that member <strong>on hold</strong> —
+        they cannot chat until the roster leader / moderator or an admin reviews it.</p>
 
       <div className="messages" aria-live="polite" aria-label="Room messages">
         {visible.length === 0 && (
@@ -329,18 +422,24 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
         <div ref={bottomRef} />
       </div>
 
-      <form className="composer" onSubmit={(e) => { e.preventDefault(); send() }}>
+      {modNotice && <p className="notice" role="alert">{modNotice}</p>}
+      <form className="composer" onSubmit={(e) => { e.preventDefault(); void send() }}>
         <label className="sr-only" htmlFor="scout-msg">Message to the room</label>
         <input id="scout-msg" value={draft} maxLength={2000} autoComplete="off"
-          placeholder={moderatorHere ? 'Type a message...' : 'Paused — waiting for moderator'}
-          disabled={!moderatorHere || room.active === false}
+          placeholder={iAmHeld ? 'On hold — waiting for moderator/admin review'
+            : !moderatorHere ? 'Paused — waiting for roster leader'
+            : groupForming && !isModerator ? `Waiting for ${SCOUT_GROUP_MIN} Scouts to start adda…`
+            : 'Type a message...'}
+          disabled={!canSend}
           onChange={(e) => setDraft(e.target.value)} />
         <button type="submit" className="primary"
-          disabled={!draft.trim() || !moderatorHere || room.active === false}>Send</button>
+          disabled={!draft.trim() || !canSend}>Send</button>
       </form>
 
       {reportTarget && (
-        <ReportDialog pool={isModerator ? 'rover' : 'scout'} roomId={room.roomId} reportedPseudonym={reportTarget}
+        <ReportDialog pool="scout" roomId={room.roomId} reportedPseudonym={reportTarget.pseudonym}
+          holdOnReport={SCOUT_REPORT_HOLD_ENABLED}
+          onSubmitted={() => applyHold(reportTarget)}
           onClose={() => setReportTarget(null)} />
       )}
     </section>

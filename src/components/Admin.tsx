@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { API_URL, errorMessage, type Pool } from '../lib/supabase'
+import { AI_MODERATION_ENABLED, SCOUT_CIRCLE_ENABLED } from '../lib/flags'
 
 /* /admin — separate route, never linked from the public UI.
  * The admin key is typed by the admin and kept in memory only;
@@ -18,6 +19,8 @@ interface Report {
   reported_country?: string | null
   reported_strikes?: number | null
   reported_banned_at?: string | null
+  reported_on_hold?: boolean | null
+  reported_hold_at?: string | null
 }
 interface Daily { day: string; pool?: string | null; category?: string | null; total: number }
 interface Moderator {
@@ -51,6 +54,7 @@ export default function Admin() {
   const [moderators, setModerators] = useState<Moderator[]>([])
   const [modMemberId, setModMemberId] = useState('')
   const [roomTitle, setRoomTitle] = useState('Icebreaker Room')
+  const [aiStatus, setAiStatus] = useState<{ai_binding:boolean;model:string|null;events:unknown[]|null;events_table_migrated:boolean}|null>(null)
   const [jamboreeOn, setJamboreeOn] = useState(false)
   const [eventTag, setEventTag] = useState('')
 
@@ -95,6 +99,7 @@ export default function Admin() {
         setModerators((mm.moderators as Moderator[]) ?? [])
       } catch { /* moderator list simply stays empty until migration runs */ }
       try {
+        try { const a = await call('/api/admin/ai-moderation'); setAiStatus(a as typeof aiStatus) } catch { setAiStatus(null) }
         const c = await call('/api/admin/config')
         setJamboreeOn(Boolean(c.jamboree_mode))
         setEventTag(typeof c.event_tag === 'string' ? c.event_tag : '')
@@ -169,6 +174,50 @@ export default function Admin() {
           </button>
         </form>
 
+
+        <nav className="admin-tabs" aria-label="Admin sections">
+          {['Dashboard','Reports','Users','Restrictions','AI Moderation','Group Management','Matching Management','Invites','Security','Audit Logs','Feature Flags','Settings'].map((t) => (
+            <a key={t} className="pill" href={`#admin-${t.toLowerCase().replace(/ /g,'-')}`}>{t}</a>
+          ))}
+        </nav>
+        <h2 id="admin-dashboard">Dashboard</h2>
+        <div className="stat-grid" aria-label="Dashboard metrics">
+          <div className="stat-card">Total Members<strong>{loaded ? '—' : '—'}</strong><span className="muted">backend metric not connected</span></div>
+          <div className="stat-card">Active Now<strong>—</strong><span className="muted">never faked</span></div>
+          <div className="stat-card">Strangers<strong>—</strong><span className="muted">active sessions not connected</span></div>
+          <div className="stat-card">Groups<strong>{rooms.length}</strong><span className="muted">rooms needing attention</span></div>
+          <div className="stat-card">Pending Reports<strong>{loaded ? shown.length : '—'}</strong></div>
+        </div>
+        <h2 id="admin-users">Users</h2><p className="muted">No public profiles. Internal user search is not connected yet; reported members appear in Reports.</p>
+        <h2 id="admin-ai-moderation">AI Moderation</h2>
+        <p className="muted">Rules filter + Cloudflare Workers AI
+          (@cf/meta/llama-guard-3-8b, free tier 10,000 neurons/day; quota
+          exhaustion falls back to rules, never billed on Workers Free).
+          Integrated in code: <strong>{AI_MODERATION_ENABLED ? 'yes' : 'no'}</strong>.
+          Live binding + recent events load from the Worker after sign-in;
+          if the events table is not migrated yet this says so honestly.</p>
+        {aiStatus && <p className="muted">Worker AI binding: <strong>{aiStatus.ai_binding ? `active (${aiStatus.model})` : 'not deployed yet'}</strong>
+          {' · '}events table: <strong>{aiStatus.events_table_migrated ? `${aiStatus.events?.length ?? 0} recent events` : 'not migrated yet'}</strong></p>}
+        <h2 id="admin-group-management">Group Management</h2><p className="muted">Scout Circle target: exactly 5 members/group. Live group allocation is not connected until the additive Circle queue migration runs on staging.</p>
+        <h2 id="admin-matching-management">Matching Management</h2><p className="muted">Queue/session health metrics are not connected yet; existing matching RPCs are preserved.</p>
+        <h2 id="admin-invites">Invites</h2><p className="muted">Invite creation UI is not connected yet. Raw invite hashes are never shown.</p>
+        <p className="muted">Unresolved reports, moderators and unmoderated-room alerts load below after sign-in.
+          Scout Circle: <strong>{SCOUT_CIRCLE_ENABLED ? 'on' : 'off (default)'}</strong>.</p>
+        <h2 id="admin-restrictions">Restrictions</h2>
+        <p className="muted">Strikes are applied from Reports (3 strikes = banned, enforced server-side).
+          Scout Circle: a report puts the reported member <strong>on hold</strong> (cannot
+          chat) until review — resolve or strike below to end the hold, or release the
+          hold without resolving. A dedicated restrictions list is not connected yet.</p>
+        <h2 id="admin-feature-flags">Feature flags</h2>
+        <p className="muted">Scout Circle target is exactly 5/group, no roster/moderator role, AI controller — gated until real AI moderation + safeguarding pass (report = temporary hold) and cannot be
+          enabled from this page in Phase 1. Jamboree event mode is managed below after sign-in.</p>
+        <h2 id="admin-security">Security</h2>
+        <p className="muted">Not connected yet — no security-event feed exists in the Worker. Phase 2+.</p>
+        <h2 id="admin-audit-logs">Audit logs</h2>
+        <p className="muted">Not connected yet — admin actions are not audit-logged in the current backend. Known gap.</p>
+        <h2 id="admin-settings">Settings</h2>
+        <p className="muted">Support email is still a placeholder; a real address is required before public pilot.</p>
+        <h2 id="admin-reports">Reports</h2>
         {loaded && (
           <>
             <h2>Jamboree Mode (event mode)</h2>
@@ -206,7 +255,8 @@ export default function Admin() {
                       : ' · no active room'}
                     <br /><span className="muted">{m.member_id}</span>
                     <span className="row tight">
-                      <button type="button" className="ghost small" disabled={busy}
+                      <button type="button" className="ghost small" disabled={busy || !SCOUT_CIRCLE_ENABLED}
+                        title={SCOUT_CIRCLE_ENABLED ? undefined : 'Scout Circle is off'}
                         onClick={() => void moderatorAct('/api/admin/rooms/create',
                           { moderator_id: m.member_id, title: roomTitle.trim() || 'Icebreaker Room' },
                           'Scout room created. The moderator must open it in the app before Scouts can join.')}>
@@ -301,7 +351,7 @@ export default function Admin() {
                   Reported: {r.reported_pseudonym}
                   {r.reported_country ? ` (${r.reported_country})` : ''}
                   {typeof r.reported_strikes === 'number' ? <> · strikes: <strong>{r.reported_strikes}/3</strong></> : null}
-                  {r.reported_banned_at ? ' · BANNED' : ''}
+                  {r.reported_banned_at ? ' · BANNED' : ''}{r.reported_on_hold ? ' · ⏸ ON HOLD (cannot chat)' : ''}
                   <br />Member {r.reported_id}
                 </p>
                 {r.note && <p>“{r.note}”</p>}
@@ -314,6 +364,11 @@ export default function Admin() {
                     onClick={() => void act('/api/admin/resolve', r.report_id, 'Report resolved without a strike.')}>
                     Mark resolved
                   </button>
+                    {r.reported_on_hold && (
+                      <button type="button" className="ghost small" disabled={busy}
+                        onClick={() => void act('/api/admin/release-hold', r.report_id, 'Hold released after review; member can chat again.')}>
+                        Release hold</button>
+                    )}
                 </div>
               </article>
             ))}

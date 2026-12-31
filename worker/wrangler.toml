@@ -23,3 +23,28 @@ crons = ["5 0 * * 1"]
 
 [observability]
 enabled = true
+
+# Workers AI (free tier: 10,000 neurons/day; quota errors, no billing
+# on Workers Free). Used by /api/moderate with @cf/meta/llama-guard-3-8b.
+[ai]
+binding = "AI"
+
+# Staging: SEPARATE Worker, never touches production scout-connect-api.
+# Deploy:  cd worker && npx wrangler deploy --env staging
+# No cron trigger on staging (the leaderboard refresh must not run twice
+# against the shared database). Secrets are NOT inherited: set staging
+# secrets separately with `wrangler secret put <NAME> --env staging`.
+# ALLOWED_ORIGIN allows production origin plus any Pages preview
+# subdomain (*.scout-connect.pages.dev); see corsHeaders in src/index.ts.
+[env.staging]
+name = "scout-connect-api-staging"
+
+[env.staging.vars]
+SUPABASE_URL = "https://uoslsgcjnagelyshhkaa.supabase.co"
+ALLOWED_ORIGIN = "https://scout-connect.pages.dev,https://*.scout-connect.pages.dev"
+
+[env.staging.ai]
+binding = "AI"
+
+[env.staging.observability]
+enabled = true

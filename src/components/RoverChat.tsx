@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import Turnstile, { turnstileConfigured, verifyTurnstileToken } from './Turnstile'
 import { getDeviceToken } from '../lib/deviceToken'
 import {
-  API_URL, errorMessage, isBannedError, parseIcebreaker, parseMatch, supabase,
+  API_URL, REALTIME_PRIVATE, errorMessage, isBannedError, parseIcebreaker, parseMatch, supabase,
   type MatchInfo, type Member, type Pool,
 } from '../lib/supabase'
 
@@ -20,11 +20,14 @@ const REPORT_CATEGORIES = [
   'Other',
 ]
 
-export function ReportDialog({ pool, matchId, roomId, reportedPseudonym, onClose }: {
+export function ReportDialog({ pool, matchId, roomId, reportedPseudonym, holdOnReport, onSubmitted, onClose }: {
   pool: Pool
   matchId?: string
   roomId?: string
   reportedPseudonym?: string
+  /** Scout Circle: reported member goes on hold until moderator/admin review. */
+  holdOnReport?: boolean
+  onSubmitted?: () => void
   onClose: () => void
 }) {
   const [category, setCategory] = useState(REPORT_CATEGORIES[0])
@@ -63,6 +66,7 @@ export function ReportDialog({ pool, matchId, roomId, reportedPseudonym, onClose
         throw new Error(data.error ?? `Report failed (HTTP ${r.status}). Please try again.`)
       }
       setDone(true)
+      onSubmitted?.()
     } catch (e) {
       setError(errorMessage(e, 'Report failed. Please check your connection and try again.'))
       setToken(null)
@@ -82,14 +86,16 @@ export function ReportDialog({ pool, matchId, roomId, reportedPseudonym, onClose
         </div>
         {done ? (
           <>
-            <p role="status">Thank you — your report was sent for admin review. Reports are
-              reviewed by a person; confirmed violations add a strike to the reported member.</p>
+            <p role="status">Thank you — your report was sent for review.{holdOnReport
+              ? ' The reported member is now on hold and cannot chat until the roster leader / moderator or an admin reviews it.'
+              : ' Reports are reviewed by a person; confirmed violations add a strike to the reported member.'}</p>
             <button type="button" className="primary" onClick={onClose}>Done</button>
           </>
         ) : (
           <>
             <p className="muted">Chat messages are not stored, so tell us what happened.
-              You can send up to 10 reports per day.</p>
+              You can send up to 10 reports per day.{holdOnReport
+                ? ' Sending this report puts the reported member on hold (no chatting) until moderator/admin review.' : ''}</p>
             {error && <p className="notice error" role="alert">{error}</p>}
             <label className="field">
               <span>Category</span>
@@ -193,7 +199,7 @@ export default function RoverChat({ member, initialMatch, jamboree, theme, onTog
     setReactions({ like: 0, heart: 0, smile: 0 })
     setEnded(null)
     setPartnerNick(null)
-    const ch = supabase.channel(`match:${match.matchId}`, { config: { broadcast: { self: false } } })
+    const ch = supabase.channel(`match:${match.matchId}`, { config: { private: REALTIME_PRIVATE, broadcast: { self: false } } })
     chan.current = ch
     ch.on('broadcast', { event: 'msg' }, ({ payload }) => {
       const p = payload as { id?: string; text?: string }
@@ -425,7 +431,7 @@ export default function RoverChat({ member, initialMatch, jamboree, theme, onTog
               onClick={onToggleTheme}>{theme === 'dark' ? 'Light mode' : 'Dark mode'}</button>
           )}
         </div>
-        <h2 id="rover-lobby-title">Rover lobby</h2>
+        <h2 id="rover-lobby-title">Scout Strangers</h2>
         <p className="muted">You are in the <strong>Rover pool (18–25)</strong> as{' '}
           <strong>{member.pseudonym}</strong> ({member.country}). You are only ever matched
           with another Rover in your own age group — never with the Scout pool.</p>
@@ -469,7 +475,7 @@ export default function RoverChat({ member, initialMatch, jamboree, theme, onTog
         {searching ? (
           <div aria-live="polite">
             <p className="searching"><span className="spinner" aria-hidden="true" />
-              Looking for a Rover{countryOnly ? ` in ${member.country}` : ' anywhere'}… ({searchSecs}s)</p>
+              Looking for a Scout{countryOnly ? ` in ${member.country}` : ' anywhere'}… ({searchSecs}s)</p>
             <p className="standby">{STANDBY_PROMPTS[promptIdx]}</p>
             <p className="muted small">These are scripted standby prompts shown while you wait —
               no external AI is chatting with you, and no fake partner is being simulated.</p>
@@ -527,6 +533,10 @@ export default function RoverChat({ member, initialMatch, jamboree, theme, onTog
       {icebreaker && !ended && (
         <p className="icebreaker-pill">Icebreaker: {icebreaker}</p>
       )}
+      {!ended && <div className="chat-tips"><strong>Conversation Tips</strong>
+        <p>Be respectful, keep the chat friendly and positive.</p>
+        <div className="starter-row">{['Nice to meet you!','What do you like?',"Let's be friends!"].map((t)=>(
+          <button key={t} type="button" className="ghost small" onClick={()=>setDraft(t)}>{t}</button>))}</div></div>}
       {error && <p className="notice error" role="alert">{error}</p>}
       <div className="row tight">
         <button type="button" className="ghost small" onClick={() => setShowNick((v) => !v)}>
@@ -615,7 +625,7 @@ export default function RoverChat({ member, initialMatch, jamboree, theme, onTog
           <div className="row">
             <button type="button" className="primary"
               onClick={() => { setMatch(null); setEnded(null); setFriendState('none'); setFriended(false) }}>
-              Find another Rover
+              Find another Scout
             </button>
             <button type="button" className="ghost" onClick={onBack}>Home</button>
             <button type="button" className="ghost" onClick={() => setShowReport(true)}>Report</button>
