@@ -6,9 +6,10 @@ import { BeforeYouStart, MeetPreferencePicker, type MeetPreference } from './com
 import { Button, Card, Checkbox, EmptyState, Footer, Header, Notice } from './components/ui'
 import { getDeviceToken } from './lib/deviceToken'
 import { ensureRealtimeAuth } from './lib/realtimeAuth'
-import { AI_MODERATION_ENABLED, SCOUT_CIRCLE_ENABLED, SUPPORT_PLACEHOLDER } from './lib/flags'
+import { initTawkControl, setTawkVisible } from './lib/tawk'
+import { AI_MODERATION_ENABLED, SCOUT_CIRCLE_ENABLED, SUPPORT_EMAIL, TEAM_EMAIL } from './lib/flags'
 import {
-  backendConnected, errorMessage, firstRow, parseMatch, parseMember,
+  API_URL, backendConnected, errorMessage, firstRow, parseMatch, parseMember,
   parsePublicStats, supabase,
   type Friend, type MatchInfo, type Member, type PublicStats, type Streak,
 } from './lib/supabase'
@@ -83,19 +84,36 @@ const PAGES: Record<string, { title: string; body: React.ReactNode }> = {
     </ul>
     <p>Only in Scout Circle (AI-controlled group adda) does being reported put you on temporary hold until an admin reviews it. In Scout Strangers 1:1, breaking the guidelines can lead to strikes, restriction, or a ban after review.</p>
   </> },
-  '/privacy': { title: 'Privacy', body: <>
+  '/privacy': { title: 'Privacy Policy', body: <>
     <p><strong>Stored:</strong> auto-generated pseudonym, country, pool, a random device token in your browser, reports/strikes, streaks and friend links.</p>
     <p><strong>Never collected:</strong> real name, birthdate, email, phone or contact details. No accounts, no passwords, no public profiles.</p>
     <p><strong>Chat messages are not stored</strong> on our servers; they exist only during the live conversation.</p>
-    <p><strong>Deletion:</strong> support contact is not yet published ({SUPPORT_PLACEHOLDER}). Clearing browser storage removes your device token from this device.</p>
+    <p><strong>Moderation:</strong> Scout Circle messages are checked by AI moderation before sending. Reports keep only the minimum record an admin needs to review safety.</p>
+    <p><strong>Your device:</strong> clearing browser storage removes your device token and saved pseudonym from this device.</p>
+    <p><strong>Deletion / questions:</strong> email <a href={`mailto:${SUPPORT_EMAIL}`}>{SUPPORT_EMAIL}</a> — see the Support page. We do not sell personal data; there is no advertising profile.</p>
   </> },
-  '/terms': { title: 'Terms', body: <>
+  '/terms': { title: 'Terms & Conditions', body: <>
     <p>Scout Connect is an anonymous community chat: Scout Strangers 1:1 random chat for Rovers aged 18–25 who confirm their age, plus Scout Circle five-member group rooms, AI-moderated, with guardian confirmation required.</p>
-    <p>By entering you confirm your age, accept the Community Guidelines, and agree to stay anonymous. We may restrict or ban members who break the rules.</p>
-    <p>The service is provided as-is during pilot. Support contact: {SUPPORT_PLACEHOLDER} (not yet published).</p>
+    <p>By ticking the acceptance box and entering, you confirm your age/guardian confirmation, accept the Community Guidelines, Privacy Policy and these Terms, and agree to stay anonymous — pseudonyms only, never share personal details or move a chat off-platform.</p>
+    <p>No harassment, hate, threats, sexual content, spam or impersonation. We may warn, hold (Scout Circle), restrict or ban members who break the rules, after review.</p>
+    <p>The service is provided as-is during pilot and may change or pause. Support: <a href={`mailto:${SUPPORT_EMAIL}`}>{SUPPORT_EMAIL}</a> · Team: <a href={`mailto:${TEAM_EMAIL}`}>{TEAM_EMAIL}</a>.</p>
+  </> },
+  '/support': { title: 'Support', body: <>
+    <Notice kind="info"><strong>Customer Support &amp; Help Desk:</strong> <a href={`mailto:${SUPPORT_EMAIL}`}>{SUPPORT_EMAIL}</a><br /><strong>Official &amp; Team Inquiries:</strong> <a href={`mailto:${TEAM_EMAIL}`}>{TEAM_EMAIL}</a></Notice>
+    <h2>Staying safe</h2>
+    <p>Never share your real name, birthdate, school, address, photos or contact details. Use Report / Block / End in any chat if someone makes you uncomfortable.</p>
+    <h2>Reports &amp; appeals</h2>
+    <p>Scout Circle reports put the reported member on temporary hold until admin review; Scout Strangers 1:1 reports are reviewed by a person. For appeals, email support above and keep your member id from the restricted page if you see one.</p>
+    <h2>Common problems</h2>
+    <ul>
+      <li><strong>Matching takes long:</strong> matching is real — it depends on another member waiting. Try again later; we never show fake people.</li>
+      <li><strong>Quick check stuck:</strong> reload once and complete the one quick check; it is asked once a day.</li>
+      <li><strong>Access restricted:</strong> your strike limit was reached; see Reports &amp; appeals above.</li>
+    </ul>
+    <p>For urgent safety concerns, contact a guardian or local emergency services.</p>
   </> },
   '/contact': { title: 'Contact', body: <>
-    <Notice kind="info"><strong>Support contact is not yet available.</strong> {SUPPORT_PLACEHOLDER} — a real support address is required before public pilot, and none has been published yet. Nothing is sent from this page.</Notice>
+    <Notice kind="info"><strong>Customer Support &amp; Help Desk:</strong> <a href={`mailto:${SUPPORT_EMAIL}`}>{SUPPORT_EMAIL}</a><br /><strong>Official &amp; Team Inquiries:</strong> <a href={`mailto:${TEAM_EMAIL}`}>{TEAM_EMAIL}</a></Notice>
     <p>For urgent safety concerns, contact a guardian or local emergency services.</p>
   </> },
   '/status': { title: 'Status', body: <>
@@ -137,10 +155,17 @@ export default function App() {
   }
   const [ageConfirmed, setAgeConfirmed] = useState(false)
   const [guidelines, setGuidelines] = useState(false)
+  const [privacyTerms, setPrivacyTerms] = useState(false)
   const [entryError, setEntryError] = useState<string | null>(null)
   const [verifying, setVerifying] = useState(false)
 
-  useEffect(() => { getDeviceToken() }, [])
+  useEffect(() => { getDeviceToken(); initTawkControl(API_URL) }, [])
+  // Support bubble: corner only on Home + Support, minimized (no popup).
+  // Hidden in entry, matching and every chat so it never disturbs.
+  useEffect(() => {
+    const inChat = inCircle || inLobby || inScoutRoom || inModeratorRoom
+    setTawkVisible(!inChat && (path === '/' || path === '/support'))
+  }, [path, inCircle, inLobby, inScoutRoom, inModeratorRoom])
   useEffect(() => {
     document.documentElement.dataset.theme = theme
     try { localStorage.setItem(THEME_KEY, theme) } catch { /* ignore */ }
@@ -187,6 +212,7 @@ export default function App() {
     savePrefs(meetPref, interests)
     if (!ageConfirmed) { setEntryError(pool === 'rover' ? 'Rovers must confirm they are 18 or older.' : 'Please confirm your guardian knows you are joining.'); return }
     if (!guidelines) { setEntryError('Please accept the Community Guidelines.'); return }
+    if (!privacyTerms) { setEntryError('Please accept the Privacy Policy and Terms & Conditions.'); return }
     if (pool === 'scout') { setInCircle(true); return } // Circle Worker queue (exactly 5, AI)
     if (!supabase || !backendConnected) {
       setEntryError('The chat backend is not connected here yet, so entry is paused. Nothing was submitted.')
@@ -265,6 +291,12 @@ export default function App() {
             <button type="button" className="inline-link" onClick={(e) => { e.preventDefault(); navigate('/guidelines') }}>
               Community Guidelines</button> — pseudonyms only, never share personal details.</>}
             checked={guidelines} onChange={(e) => setGuidelines(e.target.checked)} />
+          <Checkbox label={<>I accept the{' '}
+            <button type="button" className="inline-link" onClick={(e) => { e.preventDefault(); navigate('/privacy') }}>
+              Privacy Policy</button> and{' '}
+            <button type="button" className="inline-link" onClick={(e) => { e.preventDefault(); navigate('/terms') }}>
+              Terms &amp; Conditions</button>.</>}
+            checked={privacyTerms} onChange={(e) => setPrivacyTerms(e.target.checked)} />
           <Button type="submit" className="big" disabled={verifying || !AI_MODERATION_ENABLED} aria-busy={verifying}>
             {verifying ? 'Joining…' : 'Join a group →'}
           </Button>
@@ -295,6 +327,12 @@ export default function App() {
             <button type="button" className="inline-link" onClick={(e) => { e.preventDefault(); navigate('/guidelines') }}>
               Community Guidelines</button> — pseudonyms only, never share personal details.</>}
             checked={guidelines} onChange={(e) => setGuidelines(e.target.checked)} />
+          <Checkbox label={<>I accept the{' '}
+            <button type="button" className="inline-link" onClick={(e) => { e.preventDefault(); navigate('/privacy') }}>
+              Privacy Policy</button> and{' '}
+            <button type="button" className="inline-link" onClick={(e) => { e.preventDefault(); navigate('/terms') }}>
+              Terms &amp; Conditions</button>.</>}
+            checked={privacyTerms} onChange={(e) => setPrivacyTerms(e.target.checked)} />
           <Button type="submit" className="big" disabled={verifying} aria-busy={verifying}>
             {verifying ? 'Joining…' : 'Start chatting →'}
           </Button>
@@ -334,7 +372,7 @@ export default function App() {
         Reports and strikes are reviewed by an admin.</p>
       <p>Your member id (safe to share — not personally identifying):</p>
       <code className="member-id">{member?.id ?? savedProfile?.id ?? 'unknown'}</code>
-      <p className="muted">Appeals need a support contact, which is not yet published ({SUPPORT_PLACEHOLDER}).</p>
+      <p className="muted">For an appeal, email <a href={`mailto:${SUPPORT_EMAIL}`}>{SUPPORT_EMAIL}</a> with your member id.</p>
       <Button variant="ghost" onClick={() => navigate('/')}>Home</Button>
     </Card>)
   }

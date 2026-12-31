@@ -1,4 +1,8 @@
+import { useEffect, useRef, useState } from 'react'
 import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode } from 'react'
+import { SUPPORT_EMAIL, TEAM_EMAIL } from '../lib/flags'
+import { openTawkChat } from '../lib/tawk'
+import { API_URL } from '../lib/supabase'
 
 export function Button({ variant = 'primary', ...p }:
   ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'ghost' | 'danger' }) {
@@ -111,14 +115,78 @@ export function MatchingWait({ title, online, onlineLabel = 'online', onCancel, 
     </div>
   )
 }
+const CONTACTS = [
+  { label: 'Customer Support & Help Desk', email: SUPPORT_EMAIL },
+  { label: 'Official & Team Inquiries', email: TEAM_EMAIL },
+] as const
+
 export function Footer({ navigate }: { navigate: (path: string) => void }) {
   const links: Array<[string, string]> = [
     ['/how-it-works', 'How It Works'], ['/safety', 'Safety'],
     ['/guidelines', 'Community Guidelines'], ['/privacy', 'Privacy'],
-    ['/terms', 'Terms'], ['/contact', 'Contact'], ['/status', 'Status'],
+    ['/terms', 'Terms'], ['/support', 'Support'], ['/contact', 'Contact'], ['/status', 'Status'],
   ]
+  const [copied, setCopied] = useState<string | null>(null)
+  const [socialLinks, setSocialLinks] = useState<Array<{label:string;url:string}>>([])
+  useEffect(() => {
+    if (!API_URL) return
+    let live = true
+    fetch(`${API_URL}/api/public-config`).then((r) => r.json()).then((d) => {
+      if (live && Array.isArray(d.social_links)) {
+        setSocialLinks(d.social_links.filter((l: {url?:string}) =>
+          typeof l?.url === 'string' && l.url.startsWith('https://')))
+      }
+    }).catch(() => { /* footer simply shows no social links */ })
+    return () => { live = false }
+  }, [])
+  const timer = useRef<number | undefined>(undefined)
+  useEffect(() => () => window.clearTimeout(timer.current), [])
+
+  async function copyEmail(email: string) {
+    try {
+      await navigator.clipboard.writeText(email)
+    } catch {
+      const ta = document.createElement('textarea')
+      ta.value = email; ta.style.position = 'fixed'; ta.style.opacity = '0'
+      document.body.appendChild(ta); ta.select()
+      document.execCommand('copy'); ta.remove()
+    }
+    setCopied(email)
+    window.clearTimeout(timer.current)
+    timer.current = window.setTimeout(() => setCopied(null), 2000)
+  }
+
+  function openLiveChat() {
+    if (!openTawkChat()) { window.location.href = `mailto:${SUPPORT_EMAIL}?subject=Support%20Ticket` }
+  }
+
   return (
     <footer className="site-footer">
+      <section className="contact-support" aria-labelledby="contact-support-title">
+        <h2 id="contact-support-title">Contact &amp; Support</h2>
+        <div className="contact-grid">
+          {CONTACTS.map(({ label, email }) => (
+            <div className="contact-card" key={email}>
+              <h3>{label}</h3>
+              <a className="contact-email" href={`mailto:${email}`}>{email}</a>
+              <button type="button" className="ghost small contact-copy"
+                onClick={() => copyEmail(email)} aria-live="polite">
+                {copied === email ? 'Copied!' : 'Copy'}
+              </button>
+            </div>
+          ))}
+        </div>
+        <button type="button" className="primary contact-live-chat" onClick={openLiveChat}>
+          Live Chat / Open Ticket
+        </button>
+      </section>
+      {socialLinks.length > 0 && (
+        <nav aria-label="Social media">
+          {socialLinks.map((link) => (
+            <a key={link.url} className="footer-link" href={link.url}
+              target="_blank" rel="noopener noreferrer">{link.label}</a>
+          ))}
+        </nav>)}
       <nav aria-label="Footer">
         {links.map(([path, label]) => (
           <button key={path} type="button" className="footer-link" onClick={() => navigate(path)}>{label}</button>

@@ -4,3 +4,7 @@
   Content-Type: text/javascript; charset=utf-8
 /assets/*.css
   Content-Type: text/css; charset=utf-8
+
+/admin
+  X-Robots-Tag: noindex, nofollow
+  Cache-Control: no-store

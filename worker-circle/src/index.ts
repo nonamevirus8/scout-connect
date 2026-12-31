@@ -40,7 +40,7 @@ const MSG_TTL = 2 * 60 * 60 * 1000
 
 function cors(req: Request): Record<string, string> {
   const origin = req.headers.get('origin') ?? ''
-  const ok = /^https:\/\/([a-z0-9-]+\.)?scout-connect\.pages\.dev$/.test(origin) || origin === 'http://localhost:5173'
+  const ok = /^https:\/\/([a-z0-9-]+\.)?scout-?connect\.pages\.dev$/.test(origin) || origin === 'http://localhost:5173'
   return {
     'access-control-allow-origin': ok ? origin : 'https://scout-connect-2-0-phase-1.scout-connect.pages.dev',
     'access-control-allow-headers': 'content-type,x-device-token,x-circle-test-key,x-admin-key',

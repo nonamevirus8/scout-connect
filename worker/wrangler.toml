@@ -40,8 +40,14 @@ binding = "AI"
 name = "scout-connect-api-staging"
 
 [env.staging.vars]
+# SUPABASE_ANON_KEY = public anon key (same as frontend VITE_SUPABASE_ANON_KEY)
+CIRCLE_API_URL = "https://scout-circle-staging.rubo.workers.dev"
 SUPABASE_URL = "https://uoslsgcjnagelyshhkaa.supabase.co"
-ALLOWED_ORIGIN = "https://scout-connect.pages.dev,https://*.scout-connect.pages.dev"
+ALLOWED_ORIGIN = "https://scout-connect.pages.dev,https://*.scout-connect.pages.dev,https://scoutconnect.pages.dev,https://*.scoutconnect.pages.dev"
+
+[[env.staging.kv_namespaces]]
+binding = "CONFIG_KV"
+id = "d10ecf4355df4c1497921f883eb907bb"
 
 [env.staging.ai]
 binding = "AI"

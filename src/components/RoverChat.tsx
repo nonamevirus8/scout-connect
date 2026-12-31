@@ -281,7 +281,7 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
 
   // Real online count from backend public_stats while waiting — never faked.
   useEffect(() => {
-    if (!searching || !supabase) return
+    if ((!searching && !match) || !supabase) return
     let live = true
     const load = () => void supabase!.rpc('public_stats').then(({ data, error }) => {
       if (live && !error) setOnline(parsePublicStats(data).scoutsOnline)
@@ -289,7 +289,7 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
     load()
     const id = window.setInterval(load, 10000)
     return () => { live = false; window.clearInterval(id) }
-  }, [searching])
+  }, [searching, match?.matchId])
 
   useEffect(() => {
     if (!searching) return
@@ -393,6 +393,13 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
     setMessages((m) => [...m, msg])
     setDraft('')
     void chan.current?.send({ type: 'broadcast', event: 'msg', payload: { id: msg.id, text: msg.text } })
+  }
+
+  function sendStarter(text: string) {
+    if (!match || ended) return
+    const msg: Msg = { id: crypto.randomUUID(), mine: true, text, at: Date.now() }
+    setMessages((m) => [...m, msg])
+    void chan.current?.send({ type: 'broadcast', event: 'msg', payload: { id: msg.id, text } })
   }
 
   async function endChat(reason: string, opts: { block?: boolean; next?: boolean } = {}) {
@@ -500,54 +507,46 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
 
   return (
     <section className="chat-shell" aria-labelledby="rover-chat-title">
-      <div className="chat-topbar">
-        <p className="connected-line">
-          <span className="online-dot" aria-hidden="true" />
-          <strong id="rover-chat-title">{partnerLabel}</strong>
-          <span className="muted">· {ended ? 'Disconnected' : 'Connected'}
-            {match.partnerCountry ? ` · ${match.partnerCountry}` : ''} · Rover pool</span>
+      <div className="chat-topbar compact">
+        <img className="brand-logo chat-logo" src="/logo.png" alt="" width={34} height={34} />
+        <div className="chat-head-main">
+          <strong id="rover-chat-title">{typing ? `${partnerLabel} is typing…` : partnerLabel}</strong>
+          <span className="chat-online"><span className="online-dot" aria-hidden="true" />
+            {ended ? 'Disconnected' : online !== null ? `${online.toLocaleString()} online` : 'Connected'}
+            {match.partnerCountry ? ` · ${match.partnerCountry}` : ''}</span>
+        </div>
+        <p className="timer" aria-label={friended ? 'Friends chat, no timer' : `${mins} minutes ${secs} seconds left`}>
+          {friended ? '★' : `${mins}:${secs}`}
         </p>
-        <div className="row tight">
-          <p className="timer" aria-label={friended ? 'Friends chat, no timer' : `${mins} minutes ${secs} seconds left`}>
-            {friended ? '★ Friends' : `${mins}:${secs}`}
-          </p>
-          {onToggleTheme && (
-            <button type="button" className="theme-pill" aria-pressed={theme === 'dark'}
-              onClick={onToggleTheme}>{theme === 'dark' ? 'Light mode' : 'Dark mode'}</button>
+        <div className="chat-menu-wrap">
+          <button type="button" className="chat-menu-btn" aria-label="Chat menu" aria-expanded={menuOpen}
+            onClick={() => setMenuOpen((v) => !v)}>⋮</button>
+          {menuOpen && (
+            <div className="chat-menu" role="menu">
+              <button type="button" onClick={onBack}>⌂ Back to home</button>
+              {onToggleTheme && <button type="button" onClick={onToggleTheme}>{theme === 'dark' ? 'Light mode' : 'Dark mode'}</button>}
+              <button type="button" onClick={saveChatLocal}>⬇ Save chat on this phone</button>
+              <button type="button" onClick={() => { setMenuOpen(false); setShowNick(true) }}>⚙ Nickname: {nickname}</button>
+              <button type="button" onClick={() => { setMenuOpen(false); if (!friended && elapsed >= FRIEND_AFTER_SECONDS && friendState === 'none') void requestFriend(); else onBack() }}>★ Friends</button>
+              <button type="button" className="danger-item" onClick={() => { setMenuOpen(false); setShowReport(true) }}>⚠ Report stranger</button>
+              <button type="button" className="danger-item" onClick={() => { setMenuOpen(false); void endChat('Your partner blocked this chat and left.', { block: true, next: true }) }}>⊘ Block stranger</button>
+            </div>
           )}
-          <div className="chat-menu-wrap">
-            <button type="button" className="chat-menu-btn" aria-label="Chat menu" aria-expanded={menuOpen}
-              onClick={() => setMenuOpen((v) => !v)}>⋮</button>
-            {menuOpen && (
-              <div className="chat-menu" role="menu">
-                <button type="button" onClick={onBack}>⌂ Back to home</button>
-                <button type="button" onClick={saveChatLocal}>⬇ Save chat on this phone</button>
-                <button type="button" onClick={() => { setMenuOpen(false); if (!friended && elapsed >= FRIEND_AFTER_SECONDS && friendState === 'none') void requestFriend(); else onBack() }}>★ Friends</button>
-                <button type="button" onClick={() => { setMenuOpen(false); setShowNick(true) }}>⚙ Settings</button>
-                <button type="button" className="danger-item" onClick={() => { setMenuOpen(false); setShowReport(true) }}>⚠ Report stranger</button>
-                <button type="button" className="danger-item" onClick={() => { setMenuOpen(false); void endChat('Your partner blocked this chat and left.', { block: true, next: true }) }}>⊘ Block stranger</button>
-              </div>
-            )}
-          </div>
         </div>
       </div>
-      <p className="chat-meta">Chat ID {match.matchId.slice(0, 8)} · {new Date(match.startedAt).toLocaleDateString()}</p>
+      <p className="chat-meta">Chat {match.matchId.slice(0, 8)} · {new Date(match.startedAt).toLocaleString([], { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })}</p>
       <p className="chat-hello">You are now chatting with a fellow Scout. Say hi!</p>
       {savedNote && <p className="notice success" role="status">{savedNote}</p>}
 
-      {icebreaker && !ended && (
-        <p className="icebreaker-pill">Icebreaker: {icebreaker}</p>
+      {!ended && messages.length === 0 && (
+        <div className="starter-pills">
+          <p>Not sure how to start?</p>
+          {[icebreaker, 'Nice to meet you! What badge are you proudest of?', 'Which camp was your favourite?', 'Cricket, football or neither?']
+            .filter((t): t is string => Boolean(t)).slice(0, 3).map((t) => (
+              <button key={t} type="button" onClick={() => sendStarter(t)}>{t}</button>))}
+        </div>
       )}
-      {!ended && <div className="chat-tips"><strong>Conversation Tips</strong>
-        <p>Be respectful, keep the chat friendly and positive.</p>
-        <div className="starter-row">{['Nice to meet you!','What do you like?',"Let's be friends!"].map((t)=>(
-          <button key={t} type="button" className="ghost small" onClick={()=>setDraft(t)}>{t}</button>))}</div></div>}
       {error && <p className="notice error" role="alert">{error}</p>}
-      <div className="row tight">
-        <button type="button" className="ghost small" onClick={() => setShowNick((v) => !v)}>
-          Nickname: {nickname}
-        </button>
-      </div>
 
       {showNick && (
         <form className="row" onSubmit={(e) => { e.preventDefault(); saveNickname() }}>
@@ -560,10 +559,6 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
         </form>
       )}
 
-      {!friended && !ended && elapsed < FRIEND_AFTER_SECONDS && (
-        <p className="muted small">Friend requests unlock after 5 minutes of chatting
-          ({Math.ceil((FRIEND_AFTER_SECONDS - elapsed) / 60)} min to go).</p>
-      )}
       {!friended && !ended && elapsed >= FRIEND_AFTER_SECONDS && friendState === 'none' && (
         <button type="button" className="primary" onClick={() => void requestFriend()}>
           ★ Request to become friends
@@ -583,16 +578,8 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
           </div>
         </div>
       )}
-      {friended && (
-        <p className="notice success" role="status">★ You are friends. The timer is cancelled —
-          reopen this chat any time from your Friends list on the home page.</p>
-      )}
 
       <div className="messages" aria-live="polite" aria-label="Chat messages">
-        {messages.length === 0 && !ended && (
-          <p className="muted">Say hello! Messages travel directly between your browsers and
-            are never stored. Never share your real name, address, school or contact details.</p>
-        )}
         {messages.map((m) => (
           <div key={m.id} className={m.mine ? 'msg-row mine' : 'msg-row theirs'}>
             <div className={m.mine ? 'bubble mine' : 'bubble theirs'}>
@@ -604,25 +591,10 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
             </time>
           </div>
         ))}
-        {typing && <p className="muted small">{partnerLabel} is typing…</p>}
+        {typing && <p className="typing-line"><span className="typing-dots" aria-hidden="true"><i /><i /><i /></span>{partnerLabel} is typing</p>}
         <div ref={bottomRef} />
       </div>
 
-      {!ended && (
-          <div className="reactions" role="group" aria-label="Send a reaction">
-            {([['like', '👍', 'Like'], ['heart', '♡', 'Heart'], ['smile', '☺', 'Smile']] as const)
-              .map(([kind, glyph, label]) => (
-                <button key={kind} type="button" className="reaction-btn"
-                  aria-label={`Send ${label} reaction`}
-                  onClick={() => {
-                    setReactions((r) => ({ ...r, [kind]: (r[kind] ?? 0) + 1 }))
-                    void chan.current?.send({ type: 'broadcast', event: 'reaction', payload: { kind } })
-                  }}>
-                  <span aria-hidden="true">{glyph}</span> {reactions[kind] ?? 0}
-                </button>
-              ))}
-          </div>
-      )}
 
       {ended ? (
         <div>
@@ -650,28 +622,10 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
               setDraft(e.target.value)
               void chan.current?.send({ type: 'broadcast', event: 'typing', payload: {} })
             }} />
-          <button type="submit" className="primary" disabled={!draft.trim()}>Send</button>
+          <button type="submit" className="send-btn" aria-label="Send message" disabled={!draft.trim()}>➤</button>
         </form>
       )}
 
-      {!ended && (
-          <div className="chat-actions" role="toolbar" aria-label="Chat actions">
-            <button type="button"
-              onClick={() => void endChat('Your partner moved on to the next chat.', { next: true })}>
-              Next Stranger
-            </button>
-            <button type="button" onClick={() => void endChat('You ended the chat.')}>
-              End Chat
-            </button>
-            <button type="button" className="action-danger" onClick={() => setShowReport(true)}>
-              Report
-            </button>
-            <button type="button" className="action-danger"
-              onClick={() => void endChat('Your partner blocked this chat and left.', { block: true, next: true })}>
-              Block
-            </button>
-          </div>
-      )}
 
       {showReport && (
         <ReportDialog pool="rover" matchId={match.matchId} reportedPseudonym={match.partnerPseudonym}

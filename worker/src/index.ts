@@ -23,6 +23,7 @@
 //   POST /api/admin/leaderboard/refresh   manual weekly-refresh trigger
 //   GET  /api/admin/moderators            flagged moderators + room state
 //   POST /api/admin/moderators/set        { member_id, is_moderator }
+//   POST /api/admin/member-restriction    { member_id, banned, held }
 //   POST /api/admin/rooms/create          { moderator_id, title, unit_code }
 //   POST /api/admin/rooms/close           { room_id }
 //   POST /api/moderate           device-token checked message check:
@@ -30,6 +31,18 @@
 //                                (free tier); quota/unavailable -> rules
 //                                fallback with honest ai_status
 //   GET  /api/admin/ai-moderation  AI status + recent moderation events
+//   GET  /api/public-config        { live_support_enabled } (default false)
+//   POST /api/admin/live-support   { enabled } admin on/off, KV-persisted
+//   GET  /api/admin/me             role: super_admin | moderator
+//   GET/POST /api/admin/moderator-accounts[/add|/remove]
+//                                SUPER ADMIN ONLY: email moderators,
+//                                one-time access code shown once, KV-hashed
+//   /api/admin/circle/*          proxied Circle admin (key never shared);
+//                                moderators: view/resolve/release only
+// Roles: x-admin-key == ADMIN_KEY = Super Admin (full control, only role
+// that can change settings or add/remove moderators). Moderators sign in
+// with x-admin-email + their access code in x-admin-key and are limited
+// to viewing reports/groups/AI status and resolve/release-hold.
 //   GET  /api/health                      configured booleans (no secrets)
 // Admin routes require the x-admin-key header (constant-time compared).
 // Cron (wrangler.toml): Mondays 00:05 UTC refresh_unit_leaderboard().
@@ -38,13 +51,24 @@ import { AI_MODEL, decide, parseGuard, ruleCheck } from './moderation'
 
 interface AiBinding { run(model: string, input: unknown): Promise<unknown> }
 
+interface KvBinding {
+  get(key: string): Promise<string | null>
+  put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>
+}
+
 interface Env {
   AI?: AiBinding
+  CONFIG_KV?: KvBinding
   SUPABASE_URL: string
   SUPABASE_SERVICE_ROLE_KEY: string
   TURNSTILE_SECRET_KEY: string
   ADMIN_KEY: string
   ALLOWED_ORIGIN?: string
+  CIRCLE_API_URL?: string
+  CIRCLE_WORKER?: { fetch(req: Request): Promise<Response> }
+  SUPABASE_ANON_KEY?: string
+  SUPER_ADMIN_EMAIL?: string
+  SUPER_ADMIN_2STEP?: string
 }
 
 interface ExecutionContext {
@@ -103,7 +127,7 @@ function corsHeaders(req: Request, env: Env): Record<string, string> {
   const origin = req.headers.get('origin')
   const allowed = env.ALLOWED_ORIGIN?.trim()
   const headers: Record<string, string> = {
-    'access-control-allow-headers': 'content-type,x-device-token,x-admin-key',
+    'access-control-allow-headers': 'content-type,x-device-token,x-admin-key,x-admin-email,x-admin-otp-token',
     'access-control-allow-methods': 'GET,POST,OPTIONS',
     'access-control-max-age': '86400',
     vary: 'Origin',
@@ -128,9 +152,13 @@ function fail(req: Request, env: Env, message: string, status: number): Response
 
 // ------------------------------------------------------------- Supabase
 function serviceHeaders(env: Env): Record<string, string> {
-  // apikey only: works for both legacy service_role JWTs and new
-  // sb_secret_ keys (sending the latter as a Bearer JWT can be rejected).
-  return { apikey: env.SUPABASE_SERVICE_ROLE_KEY }
+  // Legacy service_role JWTs must also be sent as Bearer or PostgREST
+  // treats the request as anon (permission denied on service-only RPCs).
+  // New sb_secret_ keys go in apikey only; Bearer can be rejected.
+  const key = env.SUPABASE_SERVICE_ROLE_KEY
+  return key.startsWith('eyJ')
+    ? { apikey: key, authorization: `Bearer ${key}` }
+    : { apikey: key }
 }
 
 async function rpc(env: Env, fn: string, args: Record<string, unknown>): Promise<unknown> {
@@ -159,6 +187,19 @@ async function restGet<T>(env: Env, path: string): Promise<T[]> {
     )
   }
   return (Array.isArray(data) ? data : []) as T[]
+}
+
+
+
+async function restCount(env: Env, path: string): Promise<number | null> {
+  try {
+    const r = await fetch(`${env.SUPABASE_URL}/rest/v1/${path}`, {
+      headers: { ...serviceHeaders(env), prefer: 'count=exact', range: '0-0' },
+    })
+    const total = r.headers.get('content-range')?.split('/')[1]
+    const n = total ? Number(total) : NaN
+    return Number.isFinite(n) ? n : null
+  } catch { return null }
 }
 
 // ------------------------------------------------------------- Turnstile
@@ -192,6 +233,110 @@ async function adminKeyOk(req: Request, env: Env): Promise<boolean> {
   let diff = 0
   for (let i = 0; i < av.length; i++) diff |= av[i] ^ bv[i]
   return diff === 0
+}
+
+
+// ------------------------------------------------------- admin roles
+// Super Admin: the ADMIN_KEY itself — full control, sole owner of
+// settings + moderator management. Moderators: email + access code
+// (only its salted SHA-256 hash is stored in CONFIG_KV), limited to
+// report/group review. Removing a moderator deletes the hash, so the
+// code stops working immediately. No moderator can become super admin.
+type AdminRole = 'super_admin' | 'moderator'
+interface AdminIdentity { role: AdminRole; email: string | null }
+interface ModeratorAccount { email: string; salt: string; code_hash: string; created_at: string }
+const MODERATORS_KEY = 'admin_moderator_accounts_v1'
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+const normEmail = (v: unknown): string | null => {
+  const e = typeof v === 'string' ? v.trim().toLowerCase() : ''
+  return EMAIL_RE.test(e) && e.length <= 254 ? e : null
+}
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('')
+}
+function randomCode(bytes = 18): string {
+  const raw = crypto.getRandomValues(new Uint8Array(bytes))
+  return [...raw].map((b) => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[b % 32]).join('')
+}
+async function loadModerators(env: Env): Promise<ModeratorAccount[]> {
+  try {
+    const raw = await env.CONFIG_KV?.get(MODERATORS_KEY)
+    const list = raw ? JSON.parse(raw) : []
+    return Array.isArray(list) ? list.filter((m) =>
+      m && typeof m.email === 'string' && typeof m.salt === 'string' &&
+      typeof m.code_hash === 'string') : []
+  } catch { return [] }
+}
+async function saveModerators(env: Env, list: ModeratorAccount[]): Promise<void> {
+  if (!env.CONFIG_KV) throw new Error('Moderator storage (CONFIG_KV) is not bound yet.')
+  await env.CONFIG_KV.put(MODERATORS_KEY, JSON.stringify(list))
+}
+// Brute-force guard: failed moderator sign-ins are counted per
+// email+IP in KV (15-min window); 10 failures lock that pair out.
+// The Super Admin key is a long random secret compared by digest and
+// is never accepted from, or convertible into, a moderator account:
+// there is exactly one Super Admin, created once as the ADMIN_KEY
+// secret, and no endpoint can create or promote another.
+async function moderatorLockedOut(env: Env, bucket: string): Promise<boolean> {
+  try { return Number(await env.CONFIG_KV?.get(bucket) ?? 0) >= 10 } catch { return false }
+}
+async function recordModeratorFailure(env: Env, bucket: string): Promise<void> {
+  try {
+    const n = Number(await env.CONFIG_KV?.get(bucket) ?? 0) + 1
+    await env.CONFIG_KV?.put(bucket, String(n), { expirationTtl: 900 })
+  } catch { /* KV hiccup must not break sign-in */ }
+}
+async function adminIdentity(req: Request, env: Env): Promise<AdminIdentity | null> {
+  const email = normEmail(req.headers.get('x-admin-email'))
+  if (await adminKeyOk(req, env)) {
+    // The one Super Admin is bound to a single owner email; the key
+    // with any other email is rejected (no shared/alias super admins).
+    const owner = normEmail(env.SUPER_ADMIN_EMAIL)
+    if (email && owner && email !== owner) return null
+    // High security 2-step: admin key (step 1) + email OTP session
+    // token for the owner email (step 2), verified with Supabase Auth.
+    if (env.SUPER_ADMIN_2STEP === 'true' && owner) {
+      const otpToken = req.headers.get('x-admin-otp-token') ?? ''
+      if (!otpToken || !env.SUPABASE_ANON_KEY) return null
+      const u = await fetch(`${env.SUPABASE_URL}/auth/v1/user`, {
+        headers: { apikey: env.SUPABASE_ANON_KEY,
+          authorization: `Bearer ${otpToken}` },
+      }).catch(() => null)
+      if (!u?.ok) return null
+      const user = await u.json().catch(() => null) as { email?: string } | null
+      if (!user || normEmail(user.email) !== owner) return null
+    }
+    return { role: 'super_admin', email: owner }
+  }
+  const code = req.headers.get('x-admin-key') ?? ''
+  if (!email || !code || !env.CONFIG_KV) return null
+  const bucket = `admin_login_fail:${email}:${req.headers.get('cf-connecting-ip') ?? 'unknown'}`
+  if (await moderatorLockedOut(env, bucket)) return null
+  const account = (await loadModerators(env)).find((m) => m.email === email)
+  if (!account) { await recordModeratorFailure(env, bucket); return null }
+  const hash = await sha256Hex(`${account.salt}:${email}:${code}`)
+  // constant-time-ish compare of equal-length hex digests
+  let diff = hash.length ^ account.code_hash.length
+  for (let i = 0; i < Math.min(hash.length, account.code_hash.length); i++) {
+    diff |= hash.charCodeAt(i) ^ account.code_hash.charCodeAt(i)
+  }
+  if (diff !== 0) { await recordModeratorFailure(env, bucket); return null }
+  return { role: 'moderator', email }
+}
+// Moderator allow-list; everything else is Super Admin only.
+function moderatorAllowed(path: string, method: string): boolean {
+  if (method === 'GET') return [
+    '/api/admin/me', '/api/admin/reports', '/api/admin/daily',
+    '/api/admin/rooms', '/api/admin/rooms/without-moderator',
+    '/api/admin/ai-moderation', '/api/admin/config', '/api/admin/overview',
+    '/api/admin/circle/reports',
+  ].includes(path)
+  if (method === 'POST') return [
+    '/api/admin/resolve', '/api/admin/release-hold',
+    '/api/admin/circle/resolve', '/api/admin/circle/release-hold',
+  ].includes(path)
+  return false
 }
 
 async function readJson(req: Request): Promise<Record<string, unknown>> {
@@ -461,13 +606,143 @@ async function handleModerate(req: Request, env: Env): Promise<Response> {
   })
 }
 
+// Live-support on/off: persisted server-side in KV (default OFF when
+// unset/unbound, so the Tawk bubble never shows until the owner turns
+// it on in /admin). Same state for every visitor and both domains.
+const LIVE_SUPPORT_KEY = 'live_support_enabled'
+async function liveSupportEnabled(env: Env): Promise<boolean> {
+  try { return (await env.CONFIG_KV?.get(LIVE_SUPPORT_KEY)) === 'true' }
+  catch { return false }
+}
+
+
+// Social links: Super Admin add/edit in /admin Settings, stored in KV,
+// shown in the public footer via /api/public-config. https only.
+const SOCIAL_LINKS_KEY = 'social_links_v1'
+interface SocialLink { label: string; url: string }
+async function loadSocialLinks(env: Env): Promise<SocialLink[]> {
+  try {
+    const raw = await env.CONFIG_KV?.get(SOCIAL_LINKS_KEY)
+    const list = raw ? JSON.parse(raw) : []
+    return Array.isArray(list) ? list.filter((l) =>
+      l && typeof l.label === 'string' && typeof l.url === 'string' &&
+      l.url.startsWith('https://')).slice(0, 12) : []
+  } catch { return [] }
+}
+
 // ----------------------------------------------------------------- admin
 async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> {
-  if (!(await adminKeyOk(req, env))) {
-    return fail(req, env, 'Admin key required.', 401)
+  // Super Admin 2-step email OTP: sending/verifying requires the
+  // admin key first (step 1), so strangers cannot spam the owner
+  // inbox or probe codes. Codes are Supabase Auth email OTPs.
+  if ((url.pathname === '/api/admin/super-otp/send' ||
+       url.pathname === '/api/admin/super-otp/verify') && req.method === 'POST') {
+    if (!(await adminKeyOk(req, env))) {
+      return fail(req, env, 'Admin key required.', 401)
+    }
+    const owner = normEmail(env.SUPER_ADMIN_EMAIL)
+    const body = await readJson(req)
+    if (!owner || normEmail(body.email) !== owner) {
+      return fail(req, env, 'Super Admin email does not match.', 403)
+    }
+    if (!env.SUPABASE_ANON_KEY) return fail(req, env, 'Email OTP is not configured yet.', 503)
+    const authHeaders = { apikey: env.SUPABASE_ANON_KEY, 'content-type': 'application/json' }
+    if (url.pathname.endsWith('/send')) {
+      const r = await fetch(`${env.SUPABASE_URL}/auth/v1/otp`, {
+        method: 'POST', headers: authHeaders,
+        body: JSON.stringify({ email: owner, create_user: true }),
+      }).catch(() => null)
+      if (!r?.ok) {
+        const e = await r?.json().catch(() => ({})) as { msg?: string; message?: string }
+        return fail(req, env, e?.msg ?? e?.message ?? 'Could not send the email code. Please retry.', 502)
+      }
+      return json(req, env, { ok: true, sent_to: owner })
+    }
+    const code = str(body.code)
+    if (!code || !/^\d{6,8}$/.test(code)) {
+      return fail(req, env, 'Enter the code from your email.', 400)
+    }
+    const r = await fetch(`${env.SUPABASE_URL}/auth/v1/verify`, {
+      method: 'POST', headers: authHeaders,
+      body: JSON.stringify({ type: 'email', email: owner, token: code }),
+    }).catch(() => null)
+    const session = await r?.json().catch(() => null) as
+      { access_token?: string; user?: { email?: string } } | null
+    if (!r?.ok || !session?.access_token ||
+        normEmail(session.user?.email) !== owner) {
+      return fail(req, env, 'That code is wrong or expired. Request a new one.', 401)
+    }
+    return json(req, env, { ok: true, otp_token: session.access_token })
+  }
+  const identity = await adminIdentity(req, env)
+  if (!identity) {
+    return fail(req, env, 'Admin sign-in required (Super Admin key, or moderator email + access code).', 401)
   }
   const path = url.pathname
+  const isSuper = identity.role === 'super_admin'
+  if (!isSuper && !moderatorAllowed(path, req.method)) {
+    return fail(req, env, 'Moderators have limited access. This control is Super Admin only.', 403)
+  }
+  if (path === '/api/admin/me' && req.method === 'GET') {
+    return json(req, env, { ok: true, role: identity.role, email: identity.email,
+      full_control: isSuper })
+  }
+  if (path === '/api/admin/moderator-accounts' && req.method === 'GET') {
+    const list = await loadModerators(env)
+    return json(req, env, { ok: true, moderators: list.map((m) => ({
+      email: m.email, created_at: m.created_at })) })
+  }
+  if (path.startsWith('/api/admin/circle/')) {
+    // Proxy so the ADMIN_KEY is never shared with moderators; the
+    // allow-list above already limited moderator circle actions.
+    const circleBase = (env.CIRCLE_API_URL ?? 'https://scout-circle-staging.rubo.workers.dev').replace(/\/+$/, '')
+    const sub = path.slice('/api/admin/circle/'.length)
+    if (!['reports', 'resolve', 'release-hold'].includes(sub)) {
+      return fail(req, env, 'Not found', 404)
+    }
+    const upstreamReq = new Request(`${circleBase}/circle/admin/${sub}`, {
+      method: req.method,
+      headers: { 'content-type': 'application/json', 'x-admin-key': env.ADMIN_KEY },
+      body: req.method === 'POST' ? await req.text() : undefined,
+    })
+    // Service binding: a plain fetch to another workers.dev Worker on
+    // the same account does not invoke it (404).
+    const upstream = env.CIRCLE_WORKER
+      ? await env.CIRCLE_WORKER.fetch(upstreamReq)
+      : await fetch(upstreamReq)
+    const data = await upstream.json().catch(() => ({}))
+    return json(req, env, data, upstream.status)
+  }
 
+  if (path === '/api/admin/overview' && req.method === 'GET') {
+    // public_stats RPC is the honest realtime source (direct members
+    // SELECT is denied by design, RPC-only pattern).
+    const [stats, moderators] = await Promise.all([
+      // public_stats is granted to anon/authenticated only (not
+      // service_role), so call it with the public anon key.
+      (async (): Promise<Record<string, unknown> | null> => {
+        if (!env.SUPABASE_ANON_KEY) return null
+        const r = await fetch(`${env.SUPABASE_URL}/rest/v1/rpc/public_stats`, {
+          method: 'POST',
+          headers: { apikey: env.SUPABASE_ANON_KEY,
+            authorization: `Bearer ${env.SUPABASE_ANON_KEY}`,
+            'content-type': 'application/json' },
+          body: '{}',
+        }).catch(() => null)
+        return r?.ok ? await r.json().catch(() => null) : null
+      })(),
+      loadModerators(env),
+    ])
+    const num = (v: unknown) => typeof v === 'number' ? v : null
+    return json(req, env, { ok: true,
+      active_5m: num(stats?.online),
+      scouts_online: num(stats?.scouts_online),
+      rovers_online: num(stats?.rovers_online),
+      friends_today: num(stats?.friends_today),
+      moderator_accounts: isSuper ? moderators.length : null,
+      live_support_enabled: await liveSupportEnabled(env),
+      generated_at: new Date().toISOString() })
+  }
   if (path === '/api/admin/reports' && req.method === 'GET') {
     const poolParam = url.searchParams.get('pool')
     const pool = poolParam === 'scout' || poolParam === 'rover' ? poolParam : null
@@ -515,21 +790,80 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
     })
   }
   if (path === '/api/admin/config' && req.method === 'GET') {
+    // app_config table read may be privilege-denied for service_role;
+    // never let that hide the live-support switch state from admin.
     const rows = await restGet<{ jamboree_mode: boolean; event_tag: string | null }>(
       env,
       'app_config?id=eq.true&select=jamboree_mode,event_tag&limit=1',
-    )
-    return json(req, env, rows[0] ?? { jamboree_mode: false, event_tag: null })
+    ).catch(() => [])
+    return json(req, env, {
+      ...(rows[0] ?? { jamboree_mode: false, event_tag: null }),
+      live_support_enabled: await liveSupportEnabled(env),
+      social_links: await loadSocialLinks(env),
+    })
   }
   if (req.method !== 'POST') return fail(req, env, 'Not found', 404)
   const body = await readJson(req)
 
+  if (path === '/api/admin/moderator-accounts/add') {
+    const email = normEmail(body.email)
+    if (!email) return fail(req, env, 'A valid moderator email is required.', 400)
+    const list = await loadModerators(env)
+    const accessCode = randomCode()
+    const salt = randomCode(12)
+    const account: ModeratorAccount = {
+      email, salt,
+      code_hash: await sha256Hex(`${salt}:${email}:${accessCode}`),
+      created_at: new Date().toISOString(),
+    }
+    await saveModerators(env, [...list.filter((m) => m.email !== email), account])
+    // The code is returned ONCE for the Super Admin to share privately;
+    // only its hash is stored. Re-adding rotates the code.
+    return json(req, env, { ok: true, email, access_code: accessCode,
+      note: 'Share this code privately with the moderator. It is shown once.' })
+  }
+  if (path === '/api/admin/moderator-accounts/remove') {
+    const email = normEmail(body.email)
+    if (!email) return fail(req, env, 'A valid moderator email is required.', 400)
+    const list = await loadModerators(env)
+    await saveModerators(env, list.filter((m) => m.email !== email))
+    return json(req, env, { ok: true, email, removed: list.some((m) => m.email === email) })
+  }
   if (path === '/api/admin/config') {
     const result = await rpc(env, 'admin_set_event_mode', {
       p_enabled: body.jamboree_mode === true,
       p_event_tag: str(body.event_tag),
     })
     return json(req, env, result)
+  }
+  if (path === '/api/admin/social-links') {
+    if (!Array.isArray(body.links) || body.links.length > 12) {
+      return fail(req, env, 'links must be an array of at most 12 items.', 400)
+    }
+    const links: SocialLink[] = []
+    for (const item of body.links as Array<Record<string, unknown>>) {
+      const label = str(item?.label)?.slice(0, 40)
+      const url = str(item?.url)
+      let parsed: URL | null = null
+      try { parsed = url ? new URL(url) : null } catch { parsed = null }
+      if (!label || !parsed || parsed.protocol !== 'https:') {
+        return fail(req, env, 'Each social link needs a label and a valid https:// URL.', 400)
+      }
+      links.push({ label, url: parsed.toString() })
+    }
+    if (!env.CONFIG_KV) return fail(req, env, 'Social-link storage (CONFIG_KV) is not bound yet.', 503)
+    await env.CONFIG_KV.put(SOCIAL_LINKS_KEY, JSON.stringify(links))
+    return json(req, env, { ok: true, social_links: links })
+  }
+  if (path === '/api/admin/live-support') {
+    if (typeof body.enabled !== 'boolean') {
+      return fail(req, env, 'enabled must be true or false.', 400)
+    }
+    if (!env.CONFIG_KV) {
+      return fail(req, env, 'Live-support storage (CONFIG_KV) is not bound yet.', 503)
+    }
+    await env.CONFIG_KV.put(LIVE_SUPPORT_KEY, body.enabled ? 'true' : 'false')
+    return json(req, env, { ok: true, live_support_enabled: body.enabled })
   }
   if (path === '/api/admin/moderators/set') {
     const memberId = str(body.member_id)
@@ -542,6 +876,19 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
     return json(req, env, await rpc(env, 'admin_set_moderator', {
       p_member_id: memberId, p_is_moderator: body.is_moderator,
     }))
+  }
+  if (path === '/api/admin/member-restriction') {
+    const memberId = str(body.member_id)
+    if (!memberId || !UUID_RE.test(memberId)) {
+      return fail(req, env, 'A valid member_id is required.', 400)
+    }
+    if (typeof body.banned !== 'boolean' || typeof body.held !== 'boolean') {
+      return fail(req, env, 'banned and held must be true or false.', 400)
+    }
+    const result = await rpc(env, 'admin_set_member_restriction', {
+      p_member_id: memberId, p_banned: body.banned, p_held: body.held,
+    })
+    return json(req, env, result)
   }
   if (path === '/api/admin/rooms/create') {
     const moderatorId = str(body.moderator_id)
@@ -603,6 +950,7 @@ export default {
           turnstile_secret: secretReady(env.TURNSTILE_SECRET_KEY),
           admin_key: secretReady(env.ADMIN_KEY),
           ai_binding: Boolean(env.AI),
+          config_kv: Boolean(env.CONFIG_KV),
           ai_model: env.AI ? AI_MODEL : null,
           report_admin_ready: Boolean(env.SUPABASE_URL) &&
             secretReady(env.SUPABASE_SERVICE_ROLE_KEY) &&
@@ -629,6 +977,13 @@ export default {
       if (url.pathname.startsWith('/api/admin/') &&
           !secretReady(env.ADMIN_KEY)) {
         return fail(req, env, 'Admin key secret is not configured yet.', 503)
+      }
+      if (url.pathname === '/api/public-config' && req.method === 'GET') {
+        return json(req, env, {
+          ok: true,
+          live_support_enabled: await liveSupportEnabled(env),
+          social_links: await loadSocialLinks(env),
+        })
       }
       if (url.pathname === '/api/turnstile/verify' && req.method === 'POST') {
         const body = await readJson(req)

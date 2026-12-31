@@ -1,23 +1,45 @@
-/* Scout Connect 2.0 Premium Minimal tokens */
+/* Scout Connect brand color system (owner spec 2026-12-31).
+   Logo colors are FIXED in both modes: left loop #5B2C83,
+   right loop #1E6B43, woggle #9A6332, stitch #F5E6D3 (public/logo.png). */
 :root {
-  --forest:#173D2B; --ivory:#F6F7F2; --white:#FFFFFF; --sage:#DCE9DE;
-  --gold:#C69B54; --charcoal:#1C2921; --muted-text:#68756B; --soft-border:#E4E9E2;
-  --primary:var(--forest); --dark:var(--forest); --bg:var(--ivory);
-  --surface:var(--white); --accent:var(--sage); --text:var(--charcoal);
-  --muted:#4F5D53; --border:var(--soft-border);
+  /* Light Mode */
+  --bg-page: #F7F5FA;
+  --bg-card: #FFFFFF;
+  --border-color: #DFD7EC;
+  --primary-accent: #5B2C83;
+  --primary-btn-text: #FFFFFF;
+  --secondary-green: #1E6B43;
+  --text-heading: #1E1230;
+  --text-body: #4E4261;
+  --bubble-bg: #FFFFFF;
+  /* Legacy token aliases mapped onto the brand system (whole site) */
+  --forest:var(--secondary-green); --ivory:var(--bg-page); --white:#FFFFFF;
+  --sage:var(--border-color); --gold:var(--secondary-green);
+  --charcoal:var(--text-heading); --muted-text:var(--text-body);
+  --soft-border:var(--border-color);
+  --primary:var(--primary-accent); --dark:var(--text-heading); --bg:var(--bg-page);
+  --surface:var(--bg-card); --accent:var(--border-color); --text:var(--text-body);
+  --muted:var(--text-body); --border:var(--border-color);
   --error-bg:#FDECEC; --error-text:#8C1D18; --error-border:#F3C2BF;
-  --success-bg:var(--sage); --input-bg:var(--white);
-  --shadow:0 8px 24px rgba(23,61,43,.08); --radius:18px; --radius-control:12px;
+  --success-bg:var(--border-color); --input-bg:var(--bg-card);
+  --shadow:0 8px 24px rgba(91,44,131,.10); --radius:18px; --radius-control:12px;
   --fs-32:32px; --fs-24:24px; --fs-20:20px; --fs-16:16px; --fs-14:14px;
   --sp-4:4px; --sp-8:8px; --sp-12:12px; --sp-16:16px; --sp-24:24px;
   --sp-32:32px; --sp-48:48px; --sp-64:64px;
   color-scheme:light;
 }
-:root[data-theme="dark"] {
-  --primary:#7FBF9B; --dark:#DCE9DE; --bg:#0E1B12; --surface:#16241A;
-  --accent:#1E3325; --text:#F6F7F2; --muted:#B9C6BC; --border:#2E4A38;
+[data-theme="dark"] {
+  /* Dark Mode */
+  --bg-page: #140B1F;
+  --bg-card: #1E132E;
+  --border-color: #312247;
+  --primary-accent: #C79DF9;
+  --primary-btn-text: #140B1F;
+  --secondary-green: #34D399;
+  --text-heading: #FFFFFF;
+  --text-body: #C4BAD3;
+  --bubble-bg: #1E132E;
   --error-bg:#3A1A18; --error-text:#FFB4AC; --error-border:#6E2B26;
-  --success-bg:#24382C; --input-bg:#141F18;
   --shadow:0 8px 24px rgba(0,0,0,.4); color-scheme:dark;
 }
 
@@ -541,8 +563,139 @@ img,video{max-width:100%}
 
 /* Professional logo: transparent mark, correct aspect, theme-matched */
 .brand-logo{object-fit:contain;background:transparent;border-radius:0;flex:none}
-:root:not([data-theme="dark"]) .brand-logo{content:url('/logo-dark.png')}
 .logo-img{width:38px;height:38px;margin-right:10px;vertical-align:middle}
 .home-logo{width:118px;height:118px}
 .matching-logo{width:104px;height:104px}
 .admin-brand img,.admin-login img{object-fit:contain;background:transparent}
+
+/* Contact & Support footer (no floating button — Tawk bubble stays clear) */
+.site-footer{padding:28px 28px 104px}
+.contact-support{max-width:880px;margin:0 auto 18px}
+.contact-support h2{margin:0 0 14px}
+.contact-grid{display:grid;grid-template-columns:1fr;gap:14px;margin-bottom:16px}
+@media(min-width:680px){.contact-grid{grid-template-columns:1fr 1fr}}
+.contact-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow);padding:18px;display:grid;gap:8px;align-content:start;min-width:0}
+.contact-card h3{margin:0;font-size:1rem}
+.contact-email{font-weight:700;overflow-wrap:anywhere;min-height:44px;display:flex;align-items:center}
+.contact-copy{justify-self:start}
+.contact-live-chat{min-height:52px;border-radius:14px;padding:14px 24px}
+@media(max-width:640px){.site-footer{padding:24px 16px 104px}.contact-live-chat{width:100%}}
+
+/* ==== Brand color system application (owner spec 2026-12-31) ==== */
+/* Smooth theme switch (data-theme + localStorage in App/main) */
+body,.site-header,.site-footer,.card,.contact-card,.matching-wait,.queue-card,
+.chat-over-card,.stat-card,.modal,.bubble,.pill,.chip,.theme-pill,.primary,
+.ghost,.circle-btn,.start-btn,.field input,.field select,.field textarea,
+.composer input,.toolbar button,.chat-actions button,.reaction-btn,
+.admin-sidebar,.admin-nav-item,.rules-list li,.meet-toggle,.meet-opt{
+  transition:background-color .25s ease,color .25s ease,border-color .25s ease;
+}
+body{background:var(--bg-page);color:var(--text-body)}
+h1,h2,h3,.brand strong{color:var(--text-heading)}
+a,.inline-link,.header-faq{color:var(--primary-accent)}
+:focus-visible{outline-color:var(--primary-accent)}
+.card,.contact-card,.matching-wait,.queue-card,.chat-over-card,.stat-card,
+.modal,.rules-list li{background:var(--bg-card);border-color:var(--border-color)}
+.site-header,.site-footer{background:var(--bg-page);border-color:var(--border-color)}
+.theme-pill{margin-left:auto;background:var(--bg-card);color:var(--text-heading);border:1px solid var(--border-color)}
+.theme-pill:hover{background:var(--border-color)}
+/* Headline highlight */
+.accent-text{color:var(--primary-accent)}
+/* Primary pill: Scout Strangers "Start chatting →" */
+.primary,.start-btn{
+  background:var(--primary-accent);color:var(--primary-btn-text);border:0;
+}
+.primary:hover:not(:disabled),.start-btn:hover:not(:disabled){
+  background:var(--primary-accent);color:var(--primary-btn-text);filter:brightness(1.08);
+}
+.start-btn{border-radius:999px!important}
+/* Secondary pill: Scout Circle "Join a group →" */
+.circle-btn{
+  background:transparent!important;color:var(--secondary-green)!important;
+  border:1.5px solid var(--secondary-green)!important;border-radius:999px!important;
+}
+.circle-btn:hover:not(:disabled){background:var(--bg-card)!important;filter:brightness(1.05)}
+/* Chat bubbles: theirs = bubble-bg + border, mine = solid primary-accent */
+.bubble.theirs{background:var(--bubble-bg);border:1px solid var(--border-color);color:var(--text-body)}
+.bubble.mine{background:var(--primary-accent);color:var(--primary-btn-text);border:0}
+/* Fixed logo: exact artwork/colors both modes; no glow, no filter, no recolor */
+.brand-logo{background:transparent;filter:none}
+[data-theme="dark"] .brand-logo{filter:none}
+/* Remaining hard-coded accents mapped onto the system */
+.pill.active,.chip.active{background:var(--primary-accent);border-color:var(--primary-accent);color:var(--primary-btn-text)}
+.ghost{color:var(--primary-accent);border-color:var(--primary-accent)}
+.ghost:hover:not(:disabled),.footer-link:hover,.header-nav button:hover{color:var(--primary-accent)}
+.header-nav button,.safety-icon,.admin-nav-item.active,.rules-list strong{color:var(--primary-accent)}
+.check-list li::before,.gold-checks li::before{color:var(--secondary-green)}
+.gold-btn{background:var(--secondary-green)!important;color:var(--primary-btn-text)!important}
+.composer .next-btn{background:var(--primary-accent);color:var(--primary-btn-text)}
+.online-dot{background:var(--secondary-green)}
+.ring-outer{border-color:var(--primary-accent);border-top-color:transparent;border-bottom-color:transparent}
+.ring-inner{border-color:var(--secondary-green)}
+.admin-badge{background:var(--primary-accent);color:var(--primary-btn-text)}
+.admin-nav{background:var(--bg-card);color:var(--text-heading);border:1px solid var(--border-color)}
+.admin-nav a{color:var(--text-heading)}
+.admin-nav a:hover{background:var(--border-color)}
+.matching-card .primary.big:disabled{background:var(--border-color);color:var(--text-body)}
+.card-icon.orange,.match-icon.gold{filter:none}
+.logo-star{background:var(--primary-accent);color:var(--primary-btn-text)}
+[data-theme="dark"] .logo-star{background:var(--primary-accent);color:var(--primary-btn-text)}
+[data-theme="dark"] .primary,[data-theme="dark"] .pill.active{color:var(--primary-btn-text)}
+.modal-backdrop{background:rgba(20,11,31,.55)}
+/* Specificity wins over earlier layered rules */
+.start-btn{background:var(--primary-accent)!important;color:var(--primary-btn-text)!important}
+:root[data-theme="dark"] .primary:hover:not(:disabled),
+:root[data-theme="dark"] .start-btn:hover:not(:disabled){background:var(--primary-accent);color:var(--primary-btn-text)}
+:root[data-theme="dark"] .primary,:root[data-theme="dark"] .pill.active,
+:root[data-theme="dark"] .logo-star{color:var(--primary-btn-text)}
+:root[data-theme="dark"] .logo-star{background:var(--primary-accent)}
+:root[data-theme="dark"] .matching-card .primary.big:disabled{background:var(--border-color);color:var(--text-body)}
+
+/* ==== Compact mobile-first chat (reference style, Scout theme) ==== */
+.page.chat-page{max-width:760px;padding:8px 10px 0}
+.chat-shell{gap:6px;height:calc(100dvh - 16px);min-height:0}
+.chat-topbar.compact{flex-wrap:nowrap;gap:10px;margin:0;padding:8px 12px;border:1px solid var(--border-color);
+  border-radius:999px;background:var(--bg-card);box-shadow:var(--shadow)}
+.chat-logo{width:34px;height:34px;flex:none}
+.chat-head-main{display:flex;flex-direction:column;min-width:0;flex:1;line-height:1.2}
+.chat-head-main strong{color:var(--text-heading);font-size:1rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chat-online{display:flex;align-items:center;gap:6px;color:var(--text-body);font-size:.82rem}
+.chat-topbar.compact .timer{padding:4px 10px;font-size:.85rem;background:var(--border-color);color:var(--text-heading)}
+.chat-topbar.compact .chat-menu-btn{min-width:38px;min-height:38px;border:0;background:transparent}
+.chat-meta{margin:4px 0 0;font-size:.78rem}
+.chat-hello{margin:2px 0 4px;font-size:.92rem;padding:0 24px}
+.starter-pills{display:flex;flex-direction:column;align-items:center;gap:8px;padding:6px 4px}
+.starter-pills p{margin:2px 0;color:var(--text-body);font-size:.92rem}
+.starter-pills button{max-width:94%;padding:10px 18px;border-radius:999px;cursor:pointer;
+  background:var(--bg-card);border:1px solid var(--border-color);color:var(--secondary-green);
+  font-weight:700;font-size:.95rem;line-height:1.3}
+.starter-pills button:hover{border-color:var(--secondary-green)}
+.chat-shell .messages{flex:1;min-height:0;overflow-y:auto;padding:6px 2px;gap:8px}
+.bubble{padding:10px 14px;font-size:.98rem;border-radius:18px}
+.msg-time{font-size:.72rem}
+.typing-line{display:flex;align-items:center;gap:8px;color:var(--text-body);font-size:.85rem;margin:2px 4px}
+.typing-dots{display:inline-flex;gap:3px}
+.typing-dots i{width:6px;height:6px;border-radius:50%;background:var(--text-body);opacity:.5;animation:typingPulse 1s infinite}
+.typing-dots i:nth-child(2){animation-delay:.15s}.typing-dots i:nth-child(3){animation-delay:.3s}
+@keyframes typingPulse{0%,100%{opacity:.3}50%{opacity:1}}
+@media(prefers-reduced-motion:reduce){.typing-dots i{animation:none}}
+.chat-shell .composer{position:sticky;bottom:8px;gap:8px;align-items:center;padding:6px;
+  border:1px solid var(--border-color);border-radius:999px;background:var(--bg-card);box-shadow:var(--shadow)}
+.chat-shell .composer input{flex:1;min-width:0;min-height:44px;border:0;background:transparent;padding:8px 12px;font-size:1rem;color:var(--text-heading)}
+.chat-shell .composer input:focus{outline:none}
+.composer .next-btn{min-height:44px;border-radius:999px;padding:0 20px;background:var(--bg-page);color:var(--text-heading);border:1px solid var(--border-color)}
+.send-btn{flex:none;width:44px;height:44px;border-radius:50%;border:0;cursor:pointer;
+  background:var(--secondary-green);color:#fff;font-size:1rem}
+.send-btn:disabled{opacity:.45;cursor:default}
+.chat-shell .notice{margin:4px 0;padding:10px 14px;font-size:.9rem}
+@media(max-width:640px){
+  .page.chat-page{padding:6px 8px 0}
+  .chat-shell{height:calc(100dvh - 12px)}
+  .msg-row{max-width:86%}
+  .composer .next-btn{padding:0 16px}
+}
+/* Tawk support bubble: hidden outside Home/Support (chat, matching,
+   entry, admin) so it never disturbs or shifts layout. JS API
+   hideWidget is primary; this is the no-flash safety net. */
+body[data-tawk-visible="false"] iframe[src*="tawk.to"],
+body[data-tawk-visible="false"] div[id^="tawk"]{display:none!important}

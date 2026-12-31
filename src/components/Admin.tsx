@@ -1,11 +1,13 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { API_URL, errorMessage, type Pool } from '../lib/supabase'
 import { AI_MODERATION_ENABLED, SCOUT_CIRCLE_ENABLED } from '../lib/flags'
-import { CIRCLE_API_URL } from './CircleRoom'
 
 /* /admin — separate route, never linked from the public UI.
- * The admin key is typed by the admin and kept in memory only;
- * it is never bundled into the frontend build. */
+ * Super Admin (the one ADMIN_KEY, created once, full control) or a
+ * moderator (email + access code issued by the Super Admin, limited
+ * to report/group review). Credentials live in memory only and are
+ * never bundled into the frontend build. There is no way to create
+ * another Super Admin from the app. */
 
 interface Report {
   report_id: string
@@ -43,6 +45,17 @@ interface RoomAlert {
 
 export default function Admin() {
   const [key, setKey] = useState('')
+  const [email, setEmail] = useState('manikmia2049@gmail.com')
+  const [otpCode, setOtpCode] = useState('')
+  const [otpToken, setOtpToken] = useState('')
+  const [otpSent, setOtpSent] = useState(false)
+  const isSuperLogin = email.trim().toLowerCase() === 'manikmia2049@gmail.com'
+  const [role, setRole] = useState<'super_admin'|'moderator'|null>(null)
+  const isSuper = role === 'super_admin'
+  const [modAccounts, setModAccounts] = useState<Array<{email:string;created_at:string}>>([])
+  const [newModEmail, setNewModEmail] = useState('')
+  const [issuedCode, setIssuedCode] = useState<{email:string;code:string}|null>(null)
+  const [socialLinks, setSocialLinks] = useState<Array<{label:string;url:string}>>([])
   const [poolFilter, setPoolFilter] = useState<'all' | Pool>('all')
   const [reports, setReports] = useState<Report[]>([])
   const [daily, setDaily] = useState<Daily[]>([])
@@ -56,18 +69,25 @@ export default function Admin() {
   const [roomTitle, setRoomTitle] = useState('Icebreaker Room')
   const [aiStatus, setAiStatus] = useState<{ai_binding:boolean;model:string|null;events:unknown[]|null;events_table_migrated:boolean}|null>(null)
   const [jamboreeOn, setJamboreeOn] = useState(false)
+  const [liveSupportOn, setLiveSupportOn] = useState(false)
   const [eventTag, setEventTag] = useState('')
   const [section, setSection] = useState<'dashboard'|'reports'|'ai'|'groups'|'settings'>('dashboard')
   const [circleReports, setCircleReports] = useState<Array<{id:string;category:string;at:number;resolved:boolean;reported_id:string;reported_pseudonym:string;on_hold:boolean}>>([])
   const [circleHeld, setCircleHeld] = useState<Array<{id:string;pseudonym:string;country:string;held_until:number}>>([])
   const [circleGroups, setCircleGroups] = useState<Array<{id:string;members:number;created_at:number}>>([])
   const [circleQueue, setCircleQueue] = useState(0)
+  const [overview, setOverview] = useState<{active_5m:number|null;scouts_online:number|null;rovers_online:number|null;friends_today:number|null;generated_at:string}|null>(null)
+  const [updatedAt, setUpdatedAt] = useState<Date|null>(null)
+  const loadingRef = useRef(false)
+  const otpTokenRef = useRef('')
 
   async function call(path: string, body?: unknown): Promise<Record<string, unknown>> {
     if (!API_URL) throw new Error('VITE_API_URL (Worker) is not configured yet.')
     const r = await fetch(`${API_URL}${path}`, {
       method: body ? 'POST' : 'GET',
-      headers: { 'content-type': 'application/json', 'x-admin-key': key },
+      headers: { 'content-type': 'application/json', 'x-admin-key': key,
+        ...(email.trim() ? { 'x-admin-email': email.trim().toLowerCase() } : {}),
+        ...((otpTokenRef.current || otpToken) ? { 'x-admin-otp-token': otpTokenRef.current || otpToken } : {}) },
       body: body ? JSON.stringify(body) : undefined,
     })
     const data = (await r.json().catch(() => ({}))) as { error?: string }
@@ -76,15 +96,9 @@ export default function Admin() {
   }
 
   async function circleCall(path: string, body?: unknown): Promise<Record<string, unknown>> {
-    if (!CIRCLE_API_URL) throw new Error('Circle backend is not configured in this build.')
-    const r = await fetch(`${CIRCLE_API_URL}${path}`, {
-      method: body ? 'POST' : 'GET',
-      headers: { 'content-type': 'application/json', 'x-admin-key': key },
-      body: body ? JSON.stringify(body) : undefined,
-    })
-    const data = (await r.json().catch(() => ({}))) as { error?: string }
-    if (!r.ok) throw new Error(data.error ?? `Circle admin request failed (HTTP ${r.status}).`)
-    return data as Record<string, unknown>
+    // Proxied through the API Worker so the Super Admin key is never
+    // shared with moderators; server enforces the limited role.
+    return call(`/api/admin/circle/${path.replace('/circle/admin/', '')}`, body)
   }
 
   async function loadCircle() {
@@ -102,9 +116,38 @@ export default function Admin() {
     finally { setBusy(false) }
   }
 
+  async function sendOtp() {
+    setError(null); setNote(null); setBusy(true)
+    try {
+      await call('/api/admin/super-otp/send', { email: email.trim().toLowerCase() })
+      setOtpSent(true)
+      setNote('Code sent to manikmia2049@gmail.com — check inbox/spam, then enter it below.')
+    } catch (e) { setError(errorMessage(e, 'Could not send the email code.')) }
+    finally { setBusy(false) }
+  }
+  async function verifyOtpAndLoad() {
+    setError(null); setNote(null); setBusy(true)
+    try {
+      const d = await call('/api/admin/super-otp/verify',
+        { email: email.trim().toLowerCase(), code: otpCode.trim() })
+      otpTokenRef.current = String(d.otp_token)
+      setOtpToken(String(d.otp_token))
+      setNote('Email verified. Loading Super Admin…')
+      await load()
+    } catch (e) { setError(errorMessage(e, 'That code is wrong or expired.')); setBusy(false) }
+  }
   async function load(filter: 'all' | Pool = poolFilter) {
     setError(null); setNote(null); setBusy(true)
     let circleOk = false
+    let myRole: 'super_admin'|'moderator'|null = role
+    try {
+      const me = await call('/api/admin/me')
+      myRole = me.role === 'super_admin' ? 'super_admin' : 'moderator'
+      setRole(myRole)
+    } catch (e) {
+      setError(errorMessage(e, 'Sign-in failed. Super Admin: use the admin key. Moderator: use your email + access code.'))
+      setBusy(false); return
+    }
     try { await loadCircle(); circleOk = true } catch { /* circle admin may be unconfigured */ }
     try {
       const qs = filter === 'all' ? '' : `?pool=${filter}`
@@ -128,14 +171,24 @@ export default function Admin() {
       }
       setDaily(dailyRows)
       setRooms(roomRows)
-      try {
-        const mm = await call('/api/admin/moderators')
-        setModerators((mm.moderators as Moderator[]) ?? [])
-      } catch { /* moderator list simply stays empty until migration runs */ }
+      try { setOverview(await call('/api/admin/overview') as typeof overview) } catch { /* overview optional */ }
+      setUpdatedAt(new Date())
+      if (myRole === 'super_admin') {
+        try {
+          const mm = await call('/api/admin/moderators')
+          setModerators((mm.moderators as Moderator[]) ?? [])
+        } catch { /* moderator list simply stays empty until migration runs */ }
+        try {
+          const ma = await call('/api/admin/moderator-accounts')
+          setModAccounts((ma.moderators as typeof modAccounts) ?? [])
+        } catch { /* accounts list stays empty until KV is bound */ }
+      }
       try {
         try { const a = await call('/api/admin/ai-moderation'); setAiStatus(a as typeof aiStatus) } catch { setAiStatus(null) }
         const c = await call('/api/admin/config')
         setJamboreeOn(Boolean(c.jamboree_mode))
+        setLiveSupportOn(c.live_support_enabled === true)
+        if (Array.isArray(c.social_links)) setSocialLinks(c.social_links as typeof socialLinks)
         setEventTag(typeof c.event_tag === 'string' ? c.event_tag : '')
       } catch { /* Jamboree config simply stays as-is */ }
       setLoaded(true)
@@ -184,11 +237,71 @@ export default function Admin() {
     } finally { setBusy(false) }
   }
 
+  async function toggleLiveSupport(enabled: boolean) {
+    setError(null); setNote(null); setBusy(true)
+    try {
+      const c = await call('/api/admin/live-support', { enabled })
+      setLiveSupportOn(c.live_support_enabled === true)
+      setNote(c.live_support_enabled
+        ? 'Live support is ON — the support bubble shows on Home + Support.'
+        : 'Live support is OFF — the support bubble is hidden everywhere.')
+    } catch (e) {
+      setError(errorMessage(e, 'Could not change live support.'))
+    } finally { setBusy(false) }
+  }
+
+  async function saveSocialLinks() {
+    setError(null); setNote(null); setBusy(true)
+    try {
+      const d = await call('/api/admin/social-links', {
+        links: socialLinks.filter((l) => l.label.trim() && l.url.trim()),
+      })
+      setSocialLinks((d.social_links as typeof socialLinks) ?? [])
+      setNote('Social links saved — they now show in the site footer.')
+    } catch (e) { setError(errorMessage(e, 'Could not save social links. Use https:// URLs.')) }
+    finally { setBusy(false) }
+  }
+  async function addModeratorAccount() {
+    setError(null); setNote(null); setBusy(true); setIssuedCode(null)
+    try {
+      const d = await call('/api/admin/moderator-accounts/add', { email: newModEmail.trim().toLowerCase() })
+      setIssuedCode({ email: String(d.email), code: String(d.access_code) })
+      setNewModEmail('')
+      setNote('Moderator added. Share the access code privately — it is shown only once.')
+      const ma = await call('/api/admin/moderator-accounts')
+      setModAccounts((ma.moderators as typeof modAccounts) ?? [])
+    } catch (e) { setError(errorMessage(e, 'Could not add moderator.')) }
+    finally { setBusy(false) }
+  }
+  async function removeModeratorAccount(modEmail: string) {
+    setError(null); setNote(null); setBusy(true)
+    try {
+      await call('/api/admin/moderator-accounts/remove', { email: modEmail })
+      setNote(`Moderator ${modEmail} removed — their access code no longer works.`)
+      const ma = await call('/api/admin/moderator-accounts')
+      setModAccounts((ma.moderators as typeof modAccounts) ?? [])
+    } catch (e) { setError(errorMessage(e, 'Could not remove moderator.')) }
+    finally { setBusy(false) }
+  }
+
+  // Realtime-ish: silent refresh every 15s while signed in (no spinner,
+  // no layout jump). Paused while an action is running.
+  useEffect(() => {
+    if (!loaded) return
+    const id = setInterval(() => {
+      if (busy || loadingRef.current) return
+      loadingRef.current = true
+      void load().finally(() => { loadingRef.current = false })
+    }, 15000)
+    return () => clearInterval(id)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loaded, busy, poolFilter, key, email])
+
   const shown = poolFilter === 'all' ? reports : reports.filter((r) => !r.pool || r.pool === poolFilter)
   const nav: Array<[typeof section, string, string]> = [
     ['dashboard', '▦', 'Dashboard'], ['reports', '⚑', 'Reports'],
     ['ai', '✦', 'AI Moderation'], ['groups', '👥', 'Groups'],
-    ['settings', '⚙', 'Settings'],
+    ...(isSuper ? [['settings', '⚙', 'Settings'] as [typeof section, string, string]] : []),
   ]
 
   return (
@@ -209,13 +322,15 @@ export default function Admin() {
             </button>
           ))}
         </nav>
-        <p className="admin-side-note">{loaded ? '● Connected' : '○ Not signed in'}</p>
+        <p className="admin-side-note">{loaded ? `● ${isSuper ? 'Super Admin — full control' : `Moderator — limited${email ? ` · ${email}` : ''}`}` : '○ Not signed in'}</p>
       </aside>
 
       <main className="admin-main">
         <header className="admin-topbar">
           <h1>{nav.find(([id]) => id === section)?.[2]}</h1>
-          <span className="muted small">Admin key is kept in memory only, never stored.</span>
+          <span className="muted small">{loaded && updatedAt
+            ? `● Live · updated ${updatedAt.toLocaleTimeString()} · auto-refresh 15s`
+            : 'Credentials are kept in memory only, never stored.'}</span>
         </header>
         {!API_URL && <p className="notice error" role="alert">Backend Worker is not configured in this build, so admin actions are unavailable.</p>}
         {error && <p className="notice error" role="alert">{error}</p>}
@@ -225,13 +340,30 @@ export default function Admin() {
           <section className="card admin-login" aria-label="Admin sign in">
             <img className="brand-logo" src="/logo.png" alt="" width="64" height="64" />
             <h2>Welcome back</h2>
-            <p className="muted">Enter your admin key to load live reports and moderation.</p>
-            <form onSubmit={(e) => { e.preventDefault(); void load() }}>
-              <label className="field"><span>Admin key</span>
+            <p className="muted">Super Admin (manikmia2049@gmail.com): admin key + email code (2-step, full control).
+              Moderator: enter your email + the access code the Super Admin gave you (limited access).</p>
+            <form onSubmit={(e) => { e.preventDefault();
+              if (isSuperLogin && !otpToken) { if (otpSent) void verifyOtpAndLoad(); else void sendOtp() }
+              else void load() }}>
+              <label className="field"><span>Email</span>
+                <input type="email" value={email} autoComplete="username" placeholder="manikmia2049@gmail.com or moderator email"
+                  onChange={(e) => setEmail(e.target.value)} /></label>
+              <label className="field"><span>{email.trim() ? 'Access code' : 'Super Admin key'}</span>
                 <input type="password" value={key} autoComplete="off" placeholder="••••••••"
                   onChange={(e) => setKey(e.target.value)} /></label>
-              <button type="submit" className="primary big start-btn" disabled={!key || busy || !API_URL}>
-                {busy ? 'Loading…' : 'Sign in'}</button>
+              {isSuperLogin && (
+                <label className="field"><span>Email code (2-step)</span>
+                  <input inputMode="numeric" autoComplete="one-time-code" value={otpCode}
+                    placeholder={otpSent ? 'Enter code from email' : 'Press “Send email code” first'}
+                    onChange={(e) => setOtpCode(e.target.value)} /></label>)}
+              <button type="submit" className="primary big start-btn"
+                disabled={!key || busy || !API_URL || (isSuperLogin && otpSent && !otpCode.trim())}>
+                {busy ? 'Please wait…'
+                  : isSuperLogin && !otpSent ? 'Send email code'
+                  : isSuperLogin ? 'Verify code & sign in' : 'Sign in'}</button>
+              {isSuperLogin && otpSent && (
+                <button type="button" className="ghost" disabled={busy || !key}
+                  onClick={() => void sendOtp()}>Resend code</button>)}
             </form>
           </section>
         ) : (<>
@@ -239,11 +371,16 @@ export default function Admin() {
             <div className="stat-grid">
               <div className="stat-card"><span>Pending reports</span><strong>{shown.length}</strong><small>needs review</small></div>
               <div className="stat-card"><span>Rooms needing attention</span><strong>{rooms.length}</strong><small>no moderator present</small></div>
-              <div className="stat-card"><span>Moderators</span><strong>{moderators.length}</strong><small>flagged adults</small></div>
+              <div className="stat-card"><span>Moderators</span><strong>{isSuper ? modAccounts.length : '—'}</strong><small>{isSuper ? 'email accounts (Settings)' : 'Super Admin only'}</small></div>
               <div className="stat-card"><span>AI moderation</span><strong>{aiStatus?.ai_binding ? 'On' : '—'}</strong>
                 <small>{aiStatus?.ai_binding ? aiStatus.model : 'binding not confirmed'}</small></div>
+              <div className="stat-card"><span>Live support</span><strong>{liveSupportOn ? 'On' : 'Off'}</strong><small>{isSuper ? 'Settings to change' : 'Super Admin only'}</small></div>
               <div className="stat-card"><span>Scout Circle</span><strong>{SCOUT_CIRCLE_ENABLED ? 'On' : 'Off'}</strong><small>exactly 5 · AI controller</small></div>
-              <div className="stat-card"><span>Members / active now</span><strong>—</strong><small>metric not connected, never faked</small></div>
+              <div className="stat-card"><span>Active now</span><strong>{overview?.active_5m ?? '—'}</strong><small>seen in last 5 minutes</small></div>
+              <div className="stat-card"><span>Strangers online</span><strong>{overview?.rovers_online ?? '—'}</strong><small>1:1 pool</small></div>
+              <div className="stat-card"><span>Circle online</span><strong>{overview?.scouts_online ?? '—'}</strong><small>group pool</small></div>
+              <div className="stat-card"><span>Friends today</span><strong>{overview?.friends_today ?? '—'}</strong><small>accepted today (UTC)</small></div>
+              <div className="stat-card"><span>Circle live</span><strong>{circleGroups.length}</strong><small>{circleQueue} waiting · {circleHeld.length} on hold</small></div>
             </div>
             <section className="card">
               <h2>Reports per day</h2>
@@ -284,8 +421,8 @@ export default function Admin() {
                       <td>{typeof r.reported_strikes === 'number' ? `Strikes ${r.reported_strikes}/3` : '—'}
                         {r.reported_banned_at ? ' · Banned' : ''}{r.reported_on_hold ? ' · ⏸ On hold' : ''}</td>
                       <td><div className="row tight">
-                        <button type="button" className="primary small" disabled={busy}
-                          onClick={() => void act('/api/admin/strike', r.report_id, 'Strike added and report resolved.')}>Strike + resolve</button>
+                        {isSuper && <button type="button" className="primary small" disabled={busy}
+                          onClick={() => void act('/api/admin/strike', r.report_id, 'Strike added and report resolved.')}>Strike + resolve</button>}
                         <button type="button" className="ghost small" disabled={busy}
                           onClick={() => void act('/api/admin/resolve', r.report_id, 'Report resolved without a strike.')}>Resolve</button>
                         {r.reported_on_hold && (
@@ -356,8 +493,8 @@ export default function Admin() {
                     <td>{r.created_at ? new Date(r.created_at).toLocaleString() : '—'}</td></tr>))}
                   </tbody></table></div>)}
             </section>
-            <section className="card">
-              <h2>Moderators ({moderators.length})</h2>
+            {isSuper && <section className="card">
+              <h2>Flagged room moderators ({moderators.length})</h2>
               {moderators.length === 0 ? <p className="muted">No flagged moderators yet.</p> : (
                 <div className="table-wrap"><table className="admin-table">
                   <thead><tr><th>Member</th><th>Room</th><th>Actions</th></tr></thead>
@@ -389,11 +526,68 @@ export default function Admin() {
                 onClick={() => void moderatorAct('/api/admin/moderators/set',
                   { member_id: modMemberId.trim(), is_moderator: true }, 'Moderator flagged.')}>
                 Flag as moderator</button>
-            </section>
+            </section>}
           </>)}
 
-          {section === 'settings' && (
+          {section === 'settings' && isSuper && (
             <section className="card">
+              <h2>Moderator accounts ({modAccounts.length})</h2>
+              <p className="muted">Super Admin only. Add a moderator by email — they sign in at
+                /admin with that email + the access code shown once here. Moderators can review
+                reports/groups and resolve/release holds; they cannot change settings, strike/ban,
+                or add/remove anyone. Removing a moderator kills their code immediately.
+                There is only one Super Admin and no way to create another.</p>
+              {modAccounts.length === 0 ? <p className="muted">No moderator accounts yet.</p> : (
+                <div className="table-wrap"><table className="admin-table">
+                  <thead><tr><th>Email</th><th>Added</th><th>Actions</th></tr></thead>
+                  <tbody>{modAccounts.map((m) => (
+                    <tr key={m.email}><td><strong>{m.email}</strong></td>
+                    <td>{m.created_at ? new Date(m.created_at).toLocaleDateString() : '—'}</td>
+                    <td><button type="button" className="ghost small" disabled={busy}
+                      onClick={() => void removeModeratorAccount(m.email)}>Remove</button></td></tr>))}
+                  </tbody></table></div>)}
+              <label className="field"><span>Moderator email</span>
+                <input type="email" value={newModEmail} autoComplete="off" placeholder="moderator@example.com"
+                  onChange={(e) => setNewModEmail(e.target.value)} /></label>
+              <button type="button" className="primary" disabled={busy || !newModEmail.trim()}
+                onClick={() => void addModeratorAccount()}>Add moderator</button>
+              {issuedCode && (
+                <p className="notice success" role="status">Access code for {issuedCode.email}:{' '}
+                  <strong>{issuedCode.code}</strong> — share it privately, it will not be shown again.
+                  Re-adding the same email issues a new code and kills the old one.</p>)}
+              <h2>Social media links</h2>
+              <p className="muted">Super Admin only. These show in the public footer.
+                Add, edit or remove, then Save. https:// links only.</p>
+              {socialLinks.map((link, i) => (
+                <div className="row" key={i}>
+                  <label className="field"><span>Label</span>
+                    <input value={link.label} maxLength={40} placeholder="Facebook"
+                      onChange={(e) => setSocialLinks(socialLinks.map((l, j) =>
+                        j === i ? { ...l, label: e.target.value } : l))} /></label>
+                  <label className="field"><span>URL</span>
+                    <input value={link.url} placeholder="https://facebook.com/yourpage"
+                      onChange={(e) => setSocialLinks(socialLinks.map((l, j) =>
+                        j === i ? { ...l, url: e.target.value } : l))} /></label>
+                  <button type="button" className="ghost small" disabled={busy}
+                    onClick={() => setSocialLinks(socialLinks.filter((_, j) => j !== i))}>Remove</button>
+                </div>))}
+              <div className="row">
+                <button type="button" className="ghost" disabled={busy || socialLinks.length >= 12}
+                  onClick={() => setSocialLinks([...socialLinks, { label: '', url: '' }])}>
+                  + Add link</button>
+                <button type="button" className="primary" disabled={busy}
+                  onClick={() => void saveSocialLinks()}>Save social links</button>
+              </div>
+              <h2>Live support</h2>
+              <p className="muted">Controls the Tawk.to support bubble for every visitor.
+                Off = hidden everywhere (email support still works).
+                On = small corner bubble on Home + Support only, never in chat.
+                Saved on the server; visitors pick it up within a minute.</p>
+              <label className="check">
+                <input type="checkbox" checked={liveSupportOn} disabled={busy}
+                  onChange={(e) => void toggleLiveSupport(e.target.checked)} />
+                <span>Live support {liveSupportOn ? 'ON' : 'OFF'}</span>
+              </label>
               <h2>Event mode</h2>
               <label className="check">
                 <input type="checkbox" checked={jamboreeOn} onChange={(e) => setJamboreeOn(e.target.checked)} />
@@ -405,7 +599,8 @@ export default function Admin() {
               <button type="button" className="primary" disabled={busy} onClick={() => void saveConfig()}>
                 Save event mode</button>
               <h2>Honest gaps</h2>
-              <p className="muted">Support email not published yet · security/audit feed not connected ·
+              <p className="muted">Support: support.scoutandrover.bd@gmail.com · Team:
+                team.scoutandrover.bd@gmail.com · security/audit feed not connected ·
                 member search not connected. Nothing here is faked.</p>
               <button type="button" className="ghost" disabled={busy} onClick={() => void load()}>↻ Refresh data</button>
             </section>

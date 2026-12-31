@@ -4,12 +4,37 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="description" content="Scout Connect — Two Strangers. One Scout Connection. Random 1:1 chat or a five-Scout group adda, anonymous." />
-    <meta name="theme-color" content="#0E1B12" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#F7F5FA" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#140B1F" />
     <title>Scout Connect — Meet Scouts. Make connections.</title>
-    <link rel="icon" type="image/png" href="/favicon.png" />
+    <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
   </head>
   <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
+    <!-- Start of Tawk.to Script -->
+    <!-- Tawk.to Property/Widget IDs installed 2026-12-31. -->
+    <script type="text/javascript">
+    var Tawk_API=Tawk_API||{}, Tawk_LoadStart=new Date();
+    /* Live support is OFF by default (admin switch in /admin, saved
+       server-side). Start hidden everywhere; the app shows the corner
+       bubble on Home + Support only when the switch is on. */
+    Tawk_API.onLoad=function(){
+      if(Tawk_API.minimize)Tawk_API.minimize();
+      if(Tawk_API.hideWidget)Tawk_API.hideWidget();
+    };
+    (function(){
+    var propertyId='6b368eeaaaa3d9438b95cd47', widgetId='1kb6hsigr';
+    if (propertyId.indexOf('PASTE_')===0 || widgetId.indexOf('PASTE_')===0) return;
+    var s1=document.createElement("script"),s0=document.getElementsByTagName("script")[0];
+    s1.async=true;
+    s1.src='https://embed.tawk.to/'+propertyId+'/'+widgetId;
+    s1.charset='UTF-8';
+    s1.setAttribute('crossorigin','*');
+    s0.parentNode.insertBefore(s1,s0);
+    })();
+    </script>
+    <!-- End of Tawk.to Script -->
   </body>
 </html>

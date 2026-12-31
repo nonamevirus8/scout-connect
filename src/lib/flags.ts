@@ -22,4 +22,7 @@ export const AI_MODERATION_ENABLED = true
 export const SAFEGUARDING_GATE_PASSED = true
 /** Majority vs unanimous is undecided: null = configurable, no auto-add. */
 export const REPLACEMENT_CONSENT_POLICY: 'majority' | 'unanimous' = 'majority' // configurable in Circle Worker env
-export const SUPPORT_PLACEHOLDER = '[support email placeholder]'
+export const SUPPORT_EMAIL = 'support.scoutandrover.bd@gmail.com'
+export const TEAM_EMAIL = 'team.scoutandrover.bd@gmail.com'
+/** @deprecated use SUPPORT_EMAIL */
+export const SUPPORT_PLACEHOLDER = SUPPORT_EMAIL
