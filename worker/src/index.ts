@@ -261,7 +261,7 @@ async function adminKeyOk(req: Request, env: Env): Promise<boolean> {
 // (only its salted SHA-256 hash is stored in CONFIG_KV), limited to
 // report/group review. Removing a moderator deletes the hash, so the
 // code stops working immediately. No moderator can become super admin.
-type AdminRole = 'super_admin' | 'moderator'
+type AdminRole = 'system_admin' | 'super_admin' | 'admin' | 'moderator'
 interface AdminIdentity { role: AdminRole; email: string | null }
 interface ModeratorAccount { email: string; salt: string; code_hash: string; created_at: string }
 const MODERATORS_KEY = 'admin_moderator_accounts_v1'
@@ -291,6 +291,43 @@ async function saveModerators(env: Env, list: ModeratorAccount[]): Promise<void>
   if (!env.CONFIG_KV) throw new Error('Moderator storage (CONFIG_KV) is not bound yet.')
   await env.CONFIG_KV.put(MODERATORS_KEY, JSON.stringify(list))
 }
+
+// ---- Production Admin Control Center (2027-01-01) ----
+// Owner = System Admin (exclusive). Staff (Super/Admin/Moderator) in
+// KV; legacy moderator accounts migrate in-memory as role=moderator.
+// Credentials are checked on EVERY request (no long-lived session),
+// so suspend/remove revokes access immediately.
+interface StaffAccount { id:string; email:string; role:Exclude<AdminRole,'system_admin'>;
+  status:'active'|'suspended'|'invited'; salt:string; code_hash:string;
+  pw_salt?:string; pw_hash?:string; pw_iterations?:number;
+  invite_hash?:string; invite_expires?:string; created_at:string; updated_at?:string }
+const STAFF_KEY='admin_staff_accounts_v2'
+const AUDIT_KEY='admin_audit_log_v1'
+const CHAT_CONTROLS_KEY='chat_controls_v1'
+const EVENTS_KEY='admin_events_v1'
+async function loadStaff(env:Env):Promise<StaffAccount[]>{
+  try{const raw=await env.CONFIG_KV?.get(STAFF_KEY);const list=raw?JSON.parse(raw):[]
+    const staff:StaffAccount[]=Array.isArray(list)?list.filter((m:any)=>m&&m.email&&m.role&&m.salt&&m.code_hash):[]
+    for(const m of await loadModerators(env)) if(!staff.some(x=>x.email===m.email))
+      staff.push({id:'staff_'+m.email,email:m.email,role:'moderator',status:'active',salt:m.salt,code_hash:m.code_hash,created_at:m.created_at})
+    return staff}catch{return[]}}
+async function saveStaff(env:Env,list:StaffAccount[]){if(!env.CONFIG_KV)throw new Error('Staff storage (CONFIG_KV) is not bound yet.');await env.CONFIG_KV.put(STAFF_KEY,JSON.stringify(list))}
+interface AuditEntry{at:string;actor:string;role:string;action:string;target:string;result:string}
+async function audit(env:Env,id:AdminIdentity,action:string,target:string,result='ok'){
+  try{const raw=await env.CONFIG_KV?.get(AUDIT_KEY);const list:AuditEntry[]=raw?JSON.parse(raw):[]
+    list.unshift({at:new Date().toISOString(),actor:id.email??'owner',role:id.role,action,target,result})
+    await env.CONFIG_KV?.put(AUDIT_KEY,JSON.stringify(list.slice(0,500)))}catch{}}
+async function loadAudit(env:Env):Promise<AuditEntry[]>{try{const r=await env.CONFIG_KV?.get(AUDIT_KEY);return r?JSON.parse(r):[]}catch{return[]}}
+interface ChatControls{live_chat:boolean;new_conversation:boolean;ai_bot:boolean;maintenance:boolean;message:string}
+const CHAT_DEFAULT:ChatControls={live_chat:true,new_conversation:true,ai_bot:true,maintenance:false,message:'Chat is briefly paused for maintenance. Please try again soon.'}
+async function loadChatControls(env:Env):Promise<ChatControls>{
+  try{const r=await env.CONFIG_KV?.get(CHAT_CONTROLS_KEY);if(!r)return CHAT_DEFAULT
+    const c=JSON.parse(r);return{live_chat:c.live_chat!==false,new_conversation:c.new_conversation!==false,
+      ai_bot:c.ai_bot!==false,maintenance:c.maintenance===true,
+      message:typeof c.message==='string'&&c.message?c.message.slice(0,200):CHAT_DEFAULT.message}}catch{return CHAT_DEFAULT}}
+interface AdminEvent{id:string;name:string;tag:string;status:'draft'|'active'|'ended';starts_at:string|null;created_at:string}
+async function loadEvents(env:Env):Promise<AdminEvent[]>{try{const r=await env.CONFIG_KV?.get(EVENTS_KEY);return r?JSON.parse(r):[]}catch{return[]}}
+const ROLE_RANK:Record<AdminRole,number>={system_admin:4,super_admin:3,admin:2,moderator:1}
 // Brute-force guard: failed sign-ins are counted per email+IP in KV
 // (15-min window); 10 failures lock that pair out. There is exactly
 // one Super Admin (the owner email) and no endpoint can create or
@@ -421,7 +458,7 @@ async function adminIdentity(req: Request, env: Env): Promise<AdminIdentity | nu
         env, req.headers.get('x-admin-otp-token') ?? '', owner)
       if (!session) return null
     }
-    return { role: 'super_admin', email: owner }
+    return { role: 'system_admin', email: owner }
   }
   if (owner && email === owner) return null // unreachable guard
   if (await adminKeyOk(req, env)) return null // key + wrong email
@@ -429,31 +466,39 @@ async function adminIdentity(req: Request, env: Env): Promise<AdminIdentity | nu
   if (!email || !code || !env.CONFIG_KV) return null
   const bucket = `admin_login_fail:${email}:${req.headers.get('cf-connecting-ip') ?? 'unknown'}`
   if (await moderatorLockedOut(env, bucket)) return null
-  const account = (await loadModerators(env)).find((m) => m.email === email)
-  if (!account) { await recordModeratorFailure(env, bucket); return null }
+  const account = (await loadStaff(env)).find((m) => m.email === email)
+  if (!account || account.status !== 'active') { await recordModeratorFailure(env, bucket); return null }
   const hash = await sha256Hex(`${account.salt}:${email}:${code}`)
-  // constant-time-ish compare of equal-length hex digests
-  let diff = hash.length ^ account.code_hash.length
-  for (let i = 0; i < Math.min(hash.length, account.code_hash.length); i++) {
-    diff |= hash.charCodeAt(i) ^ account.code_hash.charCodeAt(i)
+  let ok = timingSafeEqualHex(hash, account.code_hash)
+  if (!ok && account.pw_hash && account.pw_salt) {
+    ok = timingSafeEqualHex(await pbkdf2Hex(code, account.pw_salt, account.pw_iterations ?? SUPER_PBKDF2_ITERATIONS), account.pw_hash)
   }
-  if (diff !== 0) { await recordModeratorFailure(env, bucket); return null }
-  return { role: 'moderator', email }
+  if (!ok) { await recordModeratorFailure(env, bucket); return null }
+  try { await env.CONFIG_KV?.delete(bucket) } catch {}
+  return { role: account.role, email }
 }
-// Moderator allow-list; everything else is Super Admin only.
-function moderatorAllowed(path: string, method: string): boolean {
-  if (method === 'GET') return [
-    '/api/admin/me', '/api/admin/reports', '/api/admin/daily',
-    '/api/admin/rooms', '/api/admin/rooms/without-moderator',
-    '/api/admin/ai-moderation', '/api/admin/config', '/api/admin/overview',
-    '/api/admin/circle/reports',
-  ].includes(path)
-  if (method === 'POST') return [
-    '/api/admin/resolve', '/api/admin/release-hold',
-    '/api/admin/circle/resolve', '/api/admin/circle/release-hold',
-  ].includes(path)
-  return false
-}
+// Server-side RBAC matrix. System=owner all; Super manages
+// Admin/Moderator + operations; Admin operations; Moderator review.
+function roleAllowed(role:AdminRole,path:string,method:string):boolean{
+  if(role==='system_admin')return true
+  const get=['/api/admin/me','/api/admin/reports','/api/admin/daily','/api/admin/rooms',
+    '/api/admin/rooms/without-moderator','/api/admin/ai-moderation','/api/admin/config',
+    '/api/admin/overview','/api/admin/circle/reports','/api/admin/members',
+    '/api/admin/chat-controls','/api/admin/events']
+  if(method==='GET'){
+    if(role==='super_admin')return [...get,'/api/admin/staff','/api/admin/audit','/api/admin/moderators','/api/admin/moderator-accounts'].includes(path)
+    return get.includes(path)}
+  if(method!=='POST')return false
+  const mod=['/api/admin/resolve','/api/admin/release-hold','/api/admin/circle/resolve','/api/admin/circle/release-hold','/api/admin/members/warn']
+  if(role==='moderator')return mod.includes(path)
+  const adm=[...mod,'/api/admin/strike','/api/admin/strike-only','/api/admin/member-restriction',
+    '/api/admin/members/restriction','/api/admin/config','/api/admin/events','/api/admin/events/status']
+  if(role==='admin')return adm.includes(path)
+  return [...adm,'/api/admin/chat-controls','/api/admin/live-support','/api/admin/social-links',
+    '/api/admin/staff/invite','/api/admin/staff/suspend','/api/admin/staff/remove',
+    '/api/admin/staff/revoke-invite','/api/admin/moderator-accounts/add','/api/admin/moderator-accounts/remove',
+    '/api/admin/moderators/set','/api/admin/rooms/create','/api/admin/rooms/close',
+    '/api/admin/leaderboard/refresh'].includes(path)}
 
 async function readJson(req: Request): Promise<Record<string, unknown>> {
   const len = Number(req.headers.get('content-length') ?? 0)
@@ -672,11 +717,12 @@ async function handleModerate(req: Request, env: Env): Promise<Response> {
   if (hits.length >= 30) return fail(req, env, 'Sending too fast. Please wait a moment.', 429)
   hits.push(now); modRate.set(member.id, hits)
 
+  const chatControls = await loadChatControls(env)
   const rule = ruleCheck(text)
   let guard = null as ReturnType<typeof parseGuard>
-  let aiStatus: 'active' | 'unavailable' | 'quota_or_error' | 'skipped_rule_severe' =
-    env.AI ? 'active' : 'unavailable'
-  if (env.AI && !rule?.severe) {
+  let aiStatus: 'active' | 'unavailable' | 'quota_or_error' | 'skipped_rule_severe' | 'disabled_by_admin' =
+    !chatControls.ai_bot ? 'disabled_by_admin' : env.AI ? 'active' : 'unavailable'
+  if (env.AI && chatControls.ai_bot && !rule?.severe) {
     try {
       const out = await env.AI.run(AI_MODEL, {
         messages: [{ role: 'user', content: text }],
@@ -863,18 +909,59 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
     try { await env.CONFIG_KV?.delete(failBucket) } catch { /* best effort */ }
     return json(req, env, { ok: true, otp_token: session.access_token, purpose })
   }
+  if (url.pathname === '/api/admin/staff/accept' && req.method === 'POST') {
+    const body = await readJson(req); const email = normEmail(body.email)
+    const invite = str(body.invite_code) ?? ''; const password = typeof body.password==='string'?body.password:''
+    if (!email || !invite) return fail(req, env, 'Email and invite code are required.', 400)
+    if (password.length < 12 || password.length > 128) return fail(req, env, 'Password must be 12-128 characters.', 400)
+    const list = await loadStaff(env); const acct = list.find(m=>m.email===email)
+    if (!acct || acct.status!=='invited' || !acct.invite_hash) return fail(req, env, 'Invite not found or already used.', 403)
+    if (acct.invite_expires && Date.now() > Date.parse(acct.invite_expires)) return fail(req, env, 'Invite expired. Ask the System Admin for a new one.', 403)
+    if (!timingSafeEqualHex(await sha256Hex(`${acct.salt}:${email}:${invite}`), acct.invite_hash))
+      return fail(req, env, 'Invite code does not match.', 403)
+    acct.pw_salt = bytesToHex(crypto.getRandomValues(new Uint8Array(16)))
+    acct.pw_iterations = SUPER_PBKDF2_ITERATIONS
+    acct.pw_hash = await pbkdf2Hex(password, acct.pw_salt, SUPER_PBKDF2_ITERATIONS)
+    acct.status='active'; delete acct.invite_hash; delete acct.invite_expires
+    acct.updated_at=new Date().toISOString(); await saveStaff(env,list)
+    await audit(env,{role:acct.role,email},'staff.accept',email)
+    return json(req, env, { ok:true, role:acct.role, note:'Account active. Sign in with your email + password.' })
+  }
   const identity = await adminIdentity(req, env)
   if (!identity) {
     return fail(req, env, 'Admin sign-in required (Super Admin password + email code, or moderator email + access code).', 401)
   }
   const path = url.pathname
-  const isSuper = identity.role === 'super_admin'
-  if (!isSuper && !moderatorAllowed(path, req.method)) {
-    return fail(req, env, 'Moderators have limited access. This control is Super Admin only.', 403)
+  const isSuper = identity.role === 'system_admin'
+  if (!roleAllowed(identity.role, path, req.method)) {
+    return fail(req, env, 'Your role does not have access to this control.', 403)
   }
   if (path === '/api/admin/me' && req.method === 'GET') {
     return json(req, env, { ok: true, role: identity.role, email: identity.email,
-      full_control: isSuper })
+      full_control: isSuper, rank: ROLE_RANK[identity.role] })
+  }
+  if (path === '/api/admin/staff' && req.method === 'GET') {
+    const list = await loadStaff(env)
+    return json(req, env, { ok:true, staff:list.map(m=>({id:m.id,email:m.email,role:m.role,
+      status:m.status,created_at:m.created_at,invite_expires:m.invite_expires??null})) })
+  }
+  if (path === '/api/admin/audit' && req.method === 'GET') {
+    return json(req, env, { ok:true, audit: await loadAudit(env) })
+  }
+  if (path === '/api/admin/chat-controls' && req.method === 'GET') {
+    return json(req, env, { ok:true, chat_controls: await loadChatControls(env) })
+  }
+  if (path === '/api/admin/events' && req.method === 'GET') {
+    return json(req, env, { ok:true, events: await loadEvents(env) })
+  }
+  if (path === '/api/admin/members' && req.method === 'GET') {
+    const q=(url.searchParams.get('q')??'').trim().slice(0,64)
+    const base='members?select=id,pseudonym,country,pool,is_moderator,banned_at,hold_at,last_seen_at,created_at&order=created_at.desc&limit=50'
+    let rows:unknown[]=[]
+    try{ rows = q && UUID_RE.test(q) ? await restGet(env,`${base}&id=eq.${q}`)
+      : q ? await restGet(env,`${base}&pseudonym=ilike.*${encodeURIComponent(q)}*`)
+      : await restGet(env,base) }catch{ rows=[] }
+    return json(req, env, { ok:true, members:rows, note:'Anonymous members only — no emails/names exist by design.' })
   }
   if (path === '/api/admin/moderator-accounts' && req.method === 'GET') {
     const list = await loadModerators(env)
@@ -928,7 +1015,13 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
       scouts_online: num(stats?.scouts_online),
       rovers_online: num(stats?.rovers_online),
       friends_today: num(stats?.friends_today),
-      moderator_accounts: isSuper ? moderators.length : null,
+      total_members: await restCount(env,'members?select=id'),
+      banned_members: await restCount(env,'members?select=id&banned_at=not.is.null'),
+      held_members: await restCount(env,'members?select=id&hold_at=not.is.null'),
+      pending_reports: await restCount(env,'reports?select=id&resolved_at=is.null'),
+      active_matches: await restCount(env,'matches?select=id&status=eq.active'),
+      chat_controls: await loadChatControls(env),
+      moderator_accounts: ROLE_RANK[identity.role]>=3 ? (await loadStaff(env)).length : null,
       live_support_enabled: await liveSupportEnabled(env),
       generated_at: new Date().toISOString() })
   }
@@ -994,6 +1087,90 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
   if (req.method !== 'POST') return fail(req, env, 'Not found', 404)
   const body = await readJson(req)
 
+  if (path === '/api/admin/chat-controls') {
+    const cur = await loadChatControls(env)
+    const next: ChatControls = { live_chat: typeof body.live_chat==='boolean'?body.live_chat:cur.live_chat,
+      new_conversation: typeof body.new_conversation==='boolean'?body.new_conversation:cur.new_conversation,
+      ai_bot: typeof body.ai_bot==='boolean'?body.ai_bot:cur.ai_bot,
+      maintenance: typeof body.maintenance==='boolean'?body.maintenance:cur.maintenance,
+      message: str(body.message)?.slice(0,200) ?? cur.message }
+    if (!env.CONFIG_KV) return fail(req, env, 'Chat-control storage (CONFIG_KV) is not bound yet.', 503)
+    await env.CONFIG_KV.put(CHAT_CONTROLS_KEY, JSON.stringify(next))
+    await audit(env, identity, 'chat-controls', JSON.stringify(next))
+    return json(req, env, { ok:true, chat_controls: next })
+  }
+  if (path === '/api/admin/events' || path === '/api/admin/events/status') {
+    if (!env.CONFIG_KV) return fail(req, env, 'Event storage (CONFIG_KV) is not bound yet.', 503)
+    const events = await loadEvents(env)
+    if (path.endsWith('/status')) {
+      const ev = events.find(e=>e.id===str(body.id))
+      if (!ev) return fail(req, env, 'Event not found.', 404)
+      const st = str(body.status); if (!st || !['draft','active','ended'].includes(st)) return fail(req, env, 'Invalid status.', 400)
+      ev.status = st as AdminEvent['status']
+      await env.CONFIG_KV.put(EVENTS_KEY, JSON.stringify(events))
+      if (st==='active') { try{ await rpc(env,'admin_set_event_mode',{p_enabled:true,p_event_tag:ev.tag}) }catch{} }
+      if (st==='ended') { try{ await rpc(env,'admin_set_event_mode',{p_enabled:false,p_event_tag:null}) }catch{} }
+      await audit(env, identity, 'event.status', `${ev.tag}:${st}`)
+      return json(req, env, { ok:true, events })
+    }
+    const name=str(body.name)?.slice(0,80); const tag=str(body.tag)?.slice(0,64)
+    if (!name || !tag) return fail(req, env, 'Event name and tag are required.', 400)
+    const ev:AdminEvent={id:'evt_'+randomCode(8).toLowerCase(),name,tag,status:'draft',
+      starts_at:str(body.starts_at),created_at:new Date().toISOString()}
+    events.unshift(ev); await env.CONFIG_KV.put(EVENTS_KEY, JSON.stringify(events.slice(0,50)))
+    await audit(env, identity, 'event.create', tag)
+    return json(req, env, { ok:true, event:ev, events })
+  }
+  if (path === '/api/admin/staff/invite' || path === '/api/admin/staff/suspend' ||
+      path === '/api/admin/staff/remove' || path === '/api/admin/staff/revoke-invite') {
+    const email = normEmail(body.email)
+    if (!email) return fail(req, env, 'A valid staff email is required.', 400)
+    if (owner && email === owner) return fail(req, env, 'The System Admin owner account cannot be changed here.', 400)
+    const list = await loadStaff(env); const existing = list.find(m=>m.email===email)
+    if (path.endsWith('/invite')) {
+      const role = str(body.role)
+      if (!role || !['super_admin','admin','moderator'].includes(role)) return fail(req, env, 'Choose Super Admin, Admin or Moderator.', 400)
+      if (identity.role!=='system_admin' && role==='super_admin')
+        return fail(req, env, 'Only the System Admin can create a Super Admin.', 403)
+      if (existing && ROLE_RANK[existing.role]>=ROLE_RANK[identity.role] && identity.role!=='system_admin')
+        return fail(req, env, 'You cannot manage staff at or above your role.', 403)
+      const days = Math.min(Math.max(Number(body.expires_days??7)||7,1),30)
+      const inviteCode = randomCode(); const salt = randomCode(12)
+      const acct:StaffAccount={id:existing?.id??('staff_'+randomCode(8).toLowerCase()),email,
+        role:role as StaffAccount['role'],status:'invited',salt,
+        code_hash: await sha256Hex(`${salt}:${email}:${randomCode()}`),
+        invite_hash: await sha256Hex(`${salt}:${email}:${inviteCode}`),
+        invite_expires:new Date(Date.now()+days*86400000).toISOString(),
+        created_at:existing?.created_at??new Date().toISOString(),updated_at:new Date().toISOString()}
+      await saveStaff(env,[...list.filter(m=>m.email!==email),acct])
+      await audit(env,identity,'staff.invite',`${email}:${role}`)
+      return json(req, env, { ok:true,email,role,invite_code:inviteCode,expires_at:acct.invite_expires,
+        note:'Share privately once. They accept at /admin (Staff invite) and set their own password. Email invite sending needs custom SMTP — not configured.' })
+    }
+    if (!existing) return fail(req, env, 'Staff account not found.', 404)
+    if (identity.role!=='system_admin' && ROLE_RANK[existing.role]>=ROLE_RANK[identity.role])
+      return fail(req, env, 'You cannot manage staff at or above your role.', 403)
+    if (path.endsWith('/suspend')) {
+      existing.status = body.suspended===false ? 'active' : 'suspended'
+      existing.updated_at=new Date().toISOString(); await saveStaff(env,list)
+      await audit(env,identity,'staff.'+existing.status,email)
+      return json(req, env, { ok:true,email,status:existing.status,note:'Checked every request — takes effect immediately.' })
+    }
+    await saveStaff(env,list.filter(m=>m.email!==email))
+    await audit(env,identity,path.endsWith('/remove')?'staff.remove':'staff.revoke-invite',email)
+    return json(req, env, { ok:true,email,removed:true })
+  }
+  if (path === '/api/admin/members/warn') {
+    const memberId=str(body.member_id)
+    if (!memberId || !UUID_RE.test(memberId)) return fail(req, env, 'A valid member_id is required.', 400)
+    let recorded=false
+    try{ const ins=await fetch(`${env.SUPABASE_URL}/rest/v1/moderation_events`,{method:'POST',
+      headers:{...serviceHeaders(env),'content-type':'application/json',prefer:'return=minimal'},
+      body:JSON.stringify({source:'rules',category:'other',member_id:memberId,action:'warn',
+        reason:(str(body.note)?.slice(0,300)??'Staff warning')})}); recorded=ins.ok }catch{}
+    await audit(env,identity,'member.warn',memberId)
+    return json(req, env, { ok:true, recorded })
+  }
   if (path === '/api/admin/moderator-accounts/add') {
     const email = normEmail(body.email)
     if (!email) return fail(req, env, 'A valid moderator email is required.', 400)
@@ -1069,7 +1246,7 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
       p_member_id: memberId, p_is_moderator: body.is_moderator,
     }))
   }
-  if (path === '/api/admin/member-restriction') {
+  if (path === '/api/admin/member-restriction' || path === '/api/admin/members/restriction') {
     const memberId = str(body.member_id)
     if (!memberId || !UUID_RE.test(memberId)) {
       return fail(req, env, 'A valid member_id is required.', 400)
@@ -1080,6 +1257,7 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
     const result = await rpc(env, 'admin_set_member_restriction', {
       p_member_id: memberId, p_banned: body.banned, p_held: body.held,
     })
+    await audit(env, identity, 'member.restriction', `${memberId} banned=${body.banned} held=${body.held}`)
     return json(req, env, result)
   }
   if (path === '/api/admin/rooms/create') {
@@ -1176,6 +1354,7 @@ export default {
           ok: true,
           live_support_enabled: await liveSupportEnabled(env),
           social_links: await loadSocialLinks(env),
+          chat_controls: await loadChatControls(env),
         })
       }
       if (url.pathname === '/api/turnstile/verify' && req.method === 'POST') {

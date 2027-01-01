@@ -352,6 +352,15 @@ export default {
     // Bot check on join, verified by the existing staging API Worker
     // (its Turnstile secret never leaves that Worker).
     if (url.pathname === '/circle/join' && req.method === 'POST') {
+      // Chat Control Center gate (server-side, all sessions).
+      try {
+        const cfgUrl = (env.TURNSTILE_VERIFY_URL ?? 'https://scout-connect-api-staging.rubo.workers.dev/api/turnstile/verify').replace('/api/turnstile/verify','/api/public-config')
+        const cfg = await fetch(cfgUrl).then(r=>r.ok?r.json():null).catch(()=>null) as {chat_controls?:{live_chat?:boolean;new_conversation?:boolean;maintenance?:boolean;message?:string}}|null
+        const c = cfg?.chat_controls
+        if (c && (c.maintenance || c.live_chat===false || c.new_conversation===false))
+          return json(req, { ok:false, error: c.message || 'Chat is briefly paused. Please try again soon.' }, 503)
+      } catch { /* fail open on config fetch error */ }
+
       const testOk = Boolean(env.TEST_KEY) && safeEqual(req.headers.get('x-circle-test-key') ?? '', env.TEST_KEY as string)
       if (!testOk) {
         const clone = req.clone()

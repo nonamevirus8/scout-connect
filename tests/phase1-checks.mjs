@@ -224,6 +224,17 @@ ok('admin nav shortcuts easy', adminPw.includes('admin-shortcuts') && adminPw.in
 ok('seo og share image + canonical + json-ld', indexHtml.includes('og:image') && indexHtml.includes('twitter:card') && indexHtml.includes('rel="canonical"') && indexHtml.includes('application/ld+json'))
 ok('about purpose clear', app.includes('Our purpose') && app.includes('find a friend beyond their own troop'))
 
+ok('admin auth return rescued from homepage to /admin', readFileSync('src/main.tsx','utf8').includes('hasAdminAuthReturn') && readFileSync('src/main.tsx','utf8').includes('window.location.replace(`/admin') && adminPw.includes('That sign-in link expired'))
+
+const w2=readFileSync('worker/src/index.ts','utf8'), a2=readFileSync('src/components/Admin.tsx','utf8'), m2=readFileSync('src/main.tsx','utf8')
+ok('RBAC 4 roles server matrix', w2.includes("'system_admin' | 'super_admin' | 'admin' | 'moderator'") && w2.includes('roleAllowed'))
+ok('staff invite accept suspend remove', w2.includes('/api/admin/staff/invite') && w2.includes('/api/admin/staff/accept') && w2.includes('staff.suspend') || w2.includes('/api/admin/staff/suspend'))
+ok('audit log + members + chat controls + events', w2.includes('/api/admin/audit') && w2.includes('/api/admin/members') && w2.includes('chat_controls') && w2.includes('/api/admin/events'))
+ok('admin role routes alias', m2.includes('/system-admin/login') && m2.includes('/moderator/login'))
+ok('chat gate public + circle server', app.includes('chatGate') && readFileSync('worker-circle/src/index.ts','utf8').includes('Chat Control Center gate'))
+ok('ai bot toggle rules fallback', w2.includes('disabled_by_admin'))
+ok('admin UI staff members control audit', a2.includes('Live Chat Control Center') && a2.includes('Audit log') && a2.includes('Members (anonymous)'))
+
 console.log(fail ? `\n${fail} FAILURES` : '\nALL PASS')
 process.exit(fail ? 1 : 0)
 

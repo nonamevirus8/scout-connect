@@ -194,6 +194,19 @@ export default function App() {
   const [privacyTerms, setPrivacyTerms] = useState(false)
   const [entryError, setEntryError] = useState<string | null>(null)
   const [verifying, setVerifying] = useState(false)
+  const [chatGate, setChatGate] = useState<string | null>(null)
+  useEffect(() => {
+    if (!API_URL) return
+    const check = () => fetch(`${API_URL}/api/public-config`, { cache: 'no-store' })
+      .then((r) => r.json()).then((d: { chat_controls?: {live_chat?:boolean;new_conversation?:boolean;maintenance?:boolean;message?:string} }) => {
+        const c = d.chat_controls
+        setChatGate(c && (c.maintenance || c.live_chat === false || c.new_conversation === false)
+          ? (c.message || 'Chat is briefly paused. Please try again soon.') : null)
+      }).catch(() => {})
+    check(); const id = setInterval(check, 30000)
+    const onFocus = () => check(); window.addEventListener('focus', onFocus)
+    return () => { clearInterval(id); window.removeEventListener('focus', onFocus) }
+  }, [])
 
   useEffect(() => { getDeviceToken(); initTawkControl(API_URL) }, [])
   // Support bubble: corner only on Home + Support, minimized (no popup).
@@ -244,6 +257,7 @@ export default function App() {
   async function enterDirect(e: React.FormEvent, pool: 'rover' | 'scout' = 'rover') {
     e.preventDefault()
     setEntryError(null)
+    if (chatGate) { setEntryError(chatGate); return }
     const entryCountry = meetPref === 'bangladesh' ? 'BD' : (country || 'BD')
     savePrefs(meetPref, interests)
     if (!ageConfirmed) { setEntryError(pool === 'rover' ? 'Rovers must confirm they are 18 or older.' : 'Please confirm your guardian knows you are joining.'); return }
@@ -429,6 +443,7 @@ export default function App() {
       <img className="home-logo brand-logo" src="/logo.png" alt="" width="132" height="132" aria-hidden="true" />
       <h1>Strangers Today.<br /><span className="accent-text">Scouts Forever.</span></h1>
       <p className="hero-sub">Two Strangers. One Scout Connection.</p>
+      {chatGate && <Notice>{chatGate}</Notice>}
       {jamboree.on && <p className="jamboree-banner" role="status">Jamboree Mode is on
         {jamboree.tag ? ` — event: ${jamboree.tag}` : ''}.</p>}
       {!backendConnected && <Notice><strong>Backend not connected.</strong>{' '}

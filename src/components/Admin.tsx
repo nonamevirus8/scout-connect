@@ -47,7 +47,7 @@ interface RoomAlert {
 export default function Admin() {
   const [key, setKey] = useState('')
   const [email, setEmail] = useState('')
-  const [loginKind, setLoginKind] = useState<'super' | 'moderator'>('super')
+  const [loginKind, setLoginKind] = useState<'super' | 'moderator' | 'invite'>(() => ['/admin/login','/moderator/login'].includes(window.location.pathname.replace(/\/+$/,'')) ? 'moderator' : 'super')
   const [otpCode, setOtpCode] = useState('')
   const [otpToken, setOtpToken] = useState('')
   const [otpSent, setOtpSent] = useState(false)
@@ -61,8 +61,9 @@ export default function Admin() {
   // Owner email is never shipped in the frontend; the server alone
   // knows and validates it. The toggle only picks which form shows.
   const isSuperLogin = loginKind === 'super'
-  const [role, setRole] = useState<'super_admin'|'moderator'|null>(null)
-  const isSuper = role === 'super_admin'
+  const [role, setRole] = useState<string|null>(null)
+  const isSuper = role === 'system_admin'
+  const rank = role==='system_admin'?4:role==='super_admin'?3:role==='admin'?2:role==='moderator'?1:0
   const [modAccounts, setModAccounts] = useState<Array<{email:string;created_at:string}>>([])
   const [newModEmail, setNewModEmail] = useState('')
   const [issuedCode, setIssuedCode] = useState<{email:string;code:string}|null>(null)
@@ -82,13 +83,23 @@ export default function Admin() {
   const [jamboreeOn, setJamboreeOn] = useState(false)
   const [liveSupportOn, setLiveSupportOn] = useState(false)
   const [eventTag, setEventTag] = useState('')
-  const [section, setSection] = useState<'dashboard'|'reports'|'ai'|'groups'|'settings'>('dashboard')
+  const [section, setSection] = useState<'dashboard'|'reports'|'ai'|'groups'|'settings'|'staff'|'members'|'control'|'audit'>('dashboard')
   const [circleReports, setCircleReports] = useState<Array<{id:string;category:string;at:number;resolved:boolean;reported_id:string;reported_pseudonym:string;on_hold:boolean}>>([])
   const [circleHeld, setCircleHeld] = useState<Array<{id:string;pseudonym:string;country:string;held_until:number}>>([])
   const [circleGroups, setCircleGroups] = useState<Array<{id:string;members:number;created_at:number}>>([])
   const [circleQueue, setCircleQueue] = useState(0)
   const [overview, setOverview] = useState<{active_5m:number|null;scouts_online:number|null;rovers_online:number|null;friends_today:number|null;generated_at:string}|null>(null)
   const [updatedAt, setUpdatedAt] = useState<Date|null>(null)
+  const [staff, setStaff] = useState<Array<{id:string;email:string;role:string;status:string;created_at:string}>>([])
+  const [inviteEmail, setInviteEmail] = useState(''); const [inviteRole, setInviteRole] = useState('moderator')
+  const [issuedInvite, setIssuedInvite] = useState<{email:string;code:string;role:string}|null>(null)
+  const [inviteCode, setInviteCode] = useState('')
+  const [members, setMembers] = useState<Array<Record<string,unknown>>>([])
+  const [memberQ, setMemberQ] = useState('')
+  const [chatControls, setChatControls] = useState<{live_chat:boolean;new_conversation:boolean;ai_bot:boolean;maintenance:boolean;message:string}|null>(null)
+  const [events, setEvents] = useState<Array<{id:string;name:string;tag:string;status:string}>>([])
+  const [eventName, setEventName] = useState(''); const [eventTagNew, setEventTagNew] = useState('')
+  const [auditLog, setAuditLog] = useState<Array<{at:string;actor:string;role:string;action:string;target:string;result:string}>>([])
   const loadingRef = useRef(false)
   const otpTokenRef = useRef('')
   const keyRef = useRef('')
@@ -137,7 +148,13 @@ export default function Admin() {
   // step (server re-validates owner email + freshness).
   useEffect(() => {
     const hash = new URLSearchParams(window.location.hash.replace(/^#/, ''))
+    const query = new URLSearchParams(window.location.search)
     const token = hash.get('access_token')
+    const authError = hash.get('error_description') || query.get('error_description')
+    if (!token && authError) {
+      setError('That sign-in link expired or was already used. Send a fresh email link, then click it once.')
+      window.history.replaceState(null, '', window.location.pathname)
+    }
     if (token) {
       otpTokenRef.current = token
       setOtpToken(token)
@@ -246,10 +263,10 @@ export default function Admin() {
   async function load(filter: 'all' | Pool = poolFilter) {
     setError(null); setNote(null); setBusy(true)
     let circleOk = false
-    let myRole: 'super_admin'|'moderator'|null = role
+    let myRole: string|null = role
     try {
       const me = await call('/api/admin/me')
-      myRole = me.role === 'super_admin' ? 'super_admin' : 'moderator'
+      myRole = String(me.role ?? 'moderator')
       setRole(myRole)
     } catch (e) {
       setError(errorMessage(e, 'Sign-in failed. Super Admin: password + email code. Moderator: email + access code.'))
@@ -279,8 +296,15 @@ export default function Admin() {
       setDaily(dailyRows)
       setRooms(roomRows)
       try { setOverview(await call('/api/admin/overview') as typeof overview) } catch { /* overview optional */ }
+      try { const cc = await call('/api/admin/chat-controls'); setChatControls(cc.chat_controls as typeof chatControls) } catch {}
+      try { const ev = await call('/api/admin/events'); setEvents((ev.events as typeof events) ?? []) } catch {}
+      try { const mb = await call('/api/admin/members'); setMembers((mb.members as typeof members) ?? []) } catch {}
+      if (myRole==='system_admin'||myRole==='super_admin') {
+        try { const st = await call('/api/admin/staff'); setStaff((st.staff as typeof staff) ?? []) } catch {}
+        try { const au = await call('/api/admin/audit'); setAuditLog((au.audit as typeof auditLog) ?? []) } catch {}
+      }
       setUpdatedAt(new Date())
-      if (myRole === 'super_admin') {
+      if (myRole === 'system_admin' || myRole === 'super_admin') {
         try {
           const mm = await call('/api/admin/moderators')
           setModerators((mm.moderators as Moderator[]) ?? [])
@@ -408,7 +432,8 @@ export default function Admin() {
   const nav: Array<[typeof section, string, string]> = [
     ['dashboard', '▦', 'Dashboard'], ['reports', '⚑', 'Reports'],
     ['ai', '✦', 'AI Moderation'], ['groups', '👥', 'Groups'],
-    ...(isSuper ? [['settings', '⚙', 'Settings'] as [typeof section, string, string]] : []),
+    ['members','◎','Members'], ['control','⏻','Chat Control'],
+    ...(rank>=3 ? [['staff','♟','Staff'],['audit','☰','Audit Log'],['settings', '⚙', 'Settings']] as Array<[typeof section,string,string]> : []),
   ]
 
   return (
@@ -429,7 +454,7 @@ export default function Admin() {
             </button>
           ))}
         </nav>
-        <p className="admin-side-note">{loaded ? `● ${isSuper ? 'Super Admin — full control' : `Moderator — limited${email ? ` · ${email}` : ''}`}` : '○ Not signed in'}</p>
+        <p className="admin-side-note">{loaded ? `● ${role ?? ''}${email ? ` · ${email}` : ''}` : '○ Not signed in'}</p>
       </aside>
 
       <main className="admin-main">
@@ -470,9 +495,17 @@ export default function Admin() {
                 onClick={() => { setLoginKind('super'); setOtpSent(false) }}>Super Admin</button>
               <button type="button" aria-pressed={!isSuperLogin}
                 className={!isSuperLogin ? 'pill active' : 'pill'}
-                onClick={() => { setLoginKind('moderator'); setOtpSent(false); setAuthMode('login') }}>Moderator</button>
+                onClick={() => { setLoginKind('moderator'); setOtpSent(false); setAuthMode('login') }}>Staff</button>
+              <button type="button" aria-pressed={loginKind==='invite'}
+                className={loginKind==='invite' ? 'pill active' : 'pill'}
+                onClick={() => { setLoginKind('invite'); setOtpSent(false) }}>Staff invite</button>
             </div>
             <form onSubmit={(e) => { e.preventDefault();
+              if (loginKind === 'invite') { void (async () => { setBusy(true); setError(null)
+                try { await call('/api/admin/staff/accept', { email: email.trim().toLowerCase(), invite_code: inviteCode.trim(), password: newPassword }, { key: '' })
+                  keyRef.current = newPassword; setKey(newPassword); setLoginKind('moderator')
+                  setNote('Invite accepted — sign in with your email + password.'); await load() }
+                catch (e) { setError(errorMessage(e, 'Invite accept failed.')) } finally { setBusy(false) } })(); return }
               if (!isSuperLogin) { void load(); return }
               if (authMode !== 'login') {
                 if (otpSent) void setPasswordAndLoad()
@@ -496,10 +529,16 @@ export default function Admin() {
                     placeholder="Same password again"
                     onChange={(e) => setConfirmPassword(e.target.value)} /></label>
               </>) : (<>
-                <label className="field"><span>{isSuperLogin ? 'Super Admin password' : 'Access code'}</span>
+                {loginKind==='invite' && (<>
+                  <label className="field"><span>Invite code</span>
+                    <input value={inviteCode} autoComplete="off" onChange={(e)=>setInviteCode(e.target.value)} /></label>
+                  <label className="field"><span>Choose your password (12+ characters)</span>
+                    <input type="password" value={newPassword} autoComplete="new-password" onChange={(e)=>setNewPassword(e.target.value)} /></label>
+                </>)}
+                {loginKind!=='invite' && <label className="field"><span>{isSuperLogin ? 'Super Admin password' : 'Password / access code'}</span>
                   <input type="password" value={key}
                     autoComplete={isSuperLogin ? 'current-password' : 'off'} placeholder="••••••••"
-                    onChange={(e) => { setKey(e.target.value); keyRef.current = e.target.value }} /></label>
+                    onChange={(e) => { setKey(e.target.value); keyRef.current = e.target.value }} /></label>}
                 {isSuperLogin && (
                   <label className="field"><span>Email code (2-step)</span>
                     <input inputMode="numeric" autoComplete="one-time-code" value={otpCode}
@@ -514,7 +553,7 @@ export default function Admin() {
                 {busy ? 'Please wait…'
                   : isSuperLogin && !otpSent ? 'Send email code'
                   : isSuperLogin && authMode !== 'login' ? 'Set password & sign in'
-                  : isSuperLogin ? 'Verify code & sign in' : 'Sign in'}</button>
+                  : isSuperLogin ? 'Verify code & sign in' : loginKind==='invite' ? 'Accept invite & sign in' : 'Sign in'}</button>
               {isSuperLogin && otpSent && (
                 <button type="button" className="ghost" disabled={busy}
                   onClick={() => void sendSuperOtp(authMode)}>Resend code</button>)}
@@ -546,6 +585,9 @@ export default function Admin() {
               <div className="stat-card"><span>Strangers online</span><strong>{overview?.rovers_online ?? '—'}</strong><small>1:1 pool</small></div>
               <div className="stat-card"><span>Circle online</span><strong>{overview?.scouts_online ?? '—'}</strong><small>group pool</small></div>
               <div className="stat-card"><span>Friends today</span><strong>{overview?.friends_today ?? '—'}</strong><small>accepted today (UTC)</small></div>
+              <div className="stat-card"><span>Total members</span><strong>{(overview as unknown as Record<string,unknown>)?.total_members as number ?? '—'}</strong><small>anonymous members</small></div>
+              <div className="stat-card"><span>Active matches</span><strong>{(overview as unknown as Record<string,unknown>)?.active_matches as number ?? '—'}</strong><small>1:1 now</small></div>
+              <div className="stat-card"><span>Banned / held</span><strong>{String((overview as unknown as Record<string,unknown>)?.banned_members ?? '—')} / {String((overview as unknown as Record<string,unknown>)?.held_members ?? '—')}</strong><small>real DB counts</small></div>
               <div className="stat-card"><span>Circle live</span><strong>{circleGroups.length}</strong><small>{circleQueue} waiting · {circleHeld.length} on hold</small></div>
             </div>
             <section className="card">
@@ -695,7 +737,77 @@ export default function Admin() {
             </section>}
           </>)}
 
-          {section === 'settings' && isSuper && (
+          {section === 'members' && (
+            <section className="card"><h2>Members (anonymous)</h2>
+              <p className="muted">Search by pseudonym or member ID. No emails or real names exist by design.</p>
+              <div className="row"><label className="field"><span>Search</span>
+                <input value={memberQ} onChange={(e)=>setMemberQ(e.target.value)} placeholder="pseudonym or uuid" /></label>
+                <button type="button" className="primary" disabled={busy} onClick={async()=>{try{const d=await call(`/api/admin/members?q=${encodeURIComponent(memberQ.trim())}`);setMembers((d.members as typeof members)??[])}catch(e){setError(errorMessage(e,'Search failed.'))}}}>Search</button></div>
+              {members.length===0?<p className="muted">No members returned.</p>:(
+              <div className="table-wrap"><table className="admin-table"><thead><tr><th>Member</th><th>Pool</th><th>Status</th><th>Actions</th></tr></thead>
+              <tbody>{members.map((m,i)=>(<tr key={String(m.id??i)}><td><strong>{String(m.pseudonym??'—')}</strong> {String(m.country??'')}<br/><span className="muted small">{String(m.id??'')}</span></td>
+                <td>{String(m.pool??'—')}</td><td>{m.banned_at?'Banned':m.hold_at?'On hold':'Active'}</td>
+                <td><div className="row tight">
+                  <button type="button" className="ghost small" disabled={busy} onClick={()=>void moderatorAct('/api/admin/members/warn',{member_id:m.id},'Warning recorded.')}>Warn</button>
+                  {rank>=2&&<button type="button" className="ghost small" disabled={busy} onClick={()=>void moderatorAct('/api/admin/members/restriction',{member_id:m.id,banned:!m.banned_at,held:Boolean(m.hold_at)},m.banned_at?'Member restored.':'Member banned.')}>{m.banned_at?'Restore':'Ban'}</button>}
+                  {rank>=2&&<button type="button" className="ghost small" disabled={busy} onClick={()=>void moderatorAct('/api/admin/members/restriction',{member_id:m.id,banned:Boolean(m.banned_at),held:!m.hold_at},m.hold_at?'Hold released.':'Member held.')}>{m.hold_at?'Release hold':'Hold'}</button>}
+                </div></td></tr>))}</tbody></table></div>)}
+            </section>)}
+          {section === 'control' && (
+            <section className="card"><h2>Live Chat Control Center</h2>
+              <p className="muted">Persisted on the server; every open device picks changes up within 30 seconds.
+                AI Bot = Circle moderation AI only — AI never chats as a stranger.</p>
+              {chatControls ? (<>
+                {([['live_chat','Global Live Chat'],['new_conversation','New conversations'],['ai_bot','AI Bot (Circle moderation)'],['maintenance','Maintenance mode']] as const).map(([k,label])=>(
+                  <label className="check" key={k}><input type="checkbox" checked={chatControls[k]} disabled={busy||rank<3}
+                    onChange={(e)=>setChatControls({...chatControls,[k]:e.target.checked})} /><span>{label} {chatControls[k]?'ON':'OFF'}</span></label>))}
+                <label className="field"><span>Maintenance message</span>
+                  <input value={chatControls.message} maxLength={200} disabled={rank<3}
+                    onChange={(e)=>setChatControls({...chatControls,message:e.target.value})} /></label>
+                {rank>=3&&<button type="button" className="primary" disabled={busy} onClick={async()=>{try{const d=await call('/api/admin/chat-controls',chatControls);setChatControls(d.chat_controls as typeof chatControls);setNote('Chat controls saved for all sessions.')}catch(e){setError(errorMessage(e,'Could not save chat controls.'))}}}>Save chat controls</button>}
+              </>) : <p className="muted">Chat controls unavailable.</p>}
+              <h2>Events</h2>
+              {events.length===0?<p className="muted">No events yet.</p>:(
+              <div className="table-wrap"><table className="admin-table"><thead><tr><th>Event</th><th>Tag</th><th>Status</th><th>Actions</th></tr></thead>
+              <tbody>{events.map(ev=>(<tr key={ev.id}><td><strong>{ev.name}</strong></td><td>{ev.tag}</td><td>{ev.status}</td>
+                <td>{rank>=2&&<div className="row tight">
+                  <button type="button" className="ghost small" disabled={busy} onClick={()=>void moderatorAct('/api/admin/events/status',{id:ev.id,status:'active'},'Event active — banner + filter live.')}>Activate</button>
+                  <button type="button" className="ghost small" disabled={busy} onClick={()=>void moderatorAct('/api/admin/events/status',{id:ev.id,status:'ended'},'Event ended.')}>End</button>
+                </div>}</td></tr>))}</tbody></table></div>)}
+              {rank>=2&&<><label className="field"><span>Event name</span><input value={eventName} onChange={(e)=>setEventName(e.target.value)} placeholder="e.g. National Jamboree" /></label>
+              <label className="field"><span>Event tag</span><input value={eventTagNew} onChange={(e)=>setEventTagNew(e.target.value)} placeholder="JAMBOREE-2027" /></label>
+              <button type="button" className="primary" disabled={busy||!eventName.trim()||!eventTagNew.trim()}
+                onClick={()=>void moderatorAct('/api/admin/events',{name:eventName.trim(),tag:eventTagNew.trim()},'Event created as draft.')}>Create event</button></>}
+            </section>)}
+          {section === 'staff' && rank>=3 && (
+            <section className="card"><h2>Staff ({staff.length})</h2>
+              <p className="muted">System Admin (owner) is exclusive. Invite Super Admin / Admin / Moderator by email;
+                share the invite code privately once — they accept below on the sign-in screen and set their own
+                password. Suspend/remove takes effect immediately. Email invite sending needs custom SMTP (not configured).</p>
+              {staff.length===0?<p className="muted">No staff yet.</p>:(
+              <div className="table-wrap"><table className="admin-table"><thead><tr><th>Email</th><th>Role</th><th>Status</th><th>Actions</th></tr></thead>
+              <tbody>{staff.map(m=>(<tr key={m.id}><td><strong>{m.email}</strong></td><td>{m.role}</td><td>{m.status}</td>
+                <td><div className="row tight">
+                  <button type="button" className="ghost small" disabled={busy} onClick={()=>void moderatorAct('/api/admin/staff/suspend',{email:m.email,suspended:m.status!=='suspended'},m.status==='suspended'?'Staff restored.':'Staff suspended — access revoked now.')}>{m.status==='suspended'?'Restore':'Suspend'}</button>
+                  <button type="button" className="ghost small" disabled={busy} onClick={()=>void moderatorAct('/api/admin/staff/remove',{email:m.email},'Staff removed — access revoked now.')}>Remove</button>
+                </div></td></tr>))}</tbody></table></div>)}
+              <label className="field"><span>Invite email</span><input type="email" value={inviteEmail} onChange={(e)=>setInviteEmail(e.target.value)} placeholder="staff@example.com" /></label>
+              <label className="field"><span>Role</span><select value={inviteRole} onChange={(e)=>setInviteRole(e.target.value)}>
+                {isSuper&&<option value="super_admin">Super Admin</option>}<option value="admin">Admin</option><option value="moderator">Moderator</option></select></label>
+              <button type="button" className="primary" disabled={busy||!inviteEmail.trim()} onClick={async()=>{
+                try{const d=await call('/api/admin/staff/invite',{email:inviteEmail.trim().toLowerCase(),role:inviteRole,expires_days:7});
+                setIssuedInvite({email:String(d.email),code:String(d.invite_code),role:String(d.role)});setInviteEmail('');await load()}
+                catch(e){setError(errorMessage(e,'Could not invite staff.'))}}}>Send invite (code)</button>
+              {issuedInvite&&<p className="notice success" role="status">Invite for {issuedInvite.email} ({issuedInvite.role}): <strong>{issuedInvite.code}</strong> — share privately, shown once, expires in 7 days.</p>}
+            </section>)}
+          {section === 'audit' && rank>=3 && (
+            <section className="card"><h2>Audit log ({auditLog.length})</h2>
+              {auditLog.length===0?<p className="muted">No admin actions recorded yet.</p>:(
+              <div className="table-wrap"><table className="admin-table"><thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Target</th></tr></thead>
+              <tbody>{auditLog.map((a,i)=>(<tr key={i}><td>{new Date(a.at).toLocaleString()}</td>
+                <td>{a.actor}<br/><span className="muted small">{a.role}</span></td><td><strong>{a.action}</strong></td><td>{a.target}</td></tr>))}</tbody></table></div>)}
+            </section>)}
+          {section === 'settings' && rank>=3 && (
             <section className="card">
               <h2>Super Admin password</h2>
               <p className="muted">Your own password + email code (2-step). The server stores
