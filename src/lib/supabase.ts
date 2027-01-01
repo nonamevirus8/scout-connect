@@ -215,6 +215,13 @@ export function errorMessage(e: unknown, fallback = 'Something went wrong. Pleas
     return 'Your access is restricted right now. Please contact Support if you think this is a mistake.'
   if (/too many|rate.?limit|wait a minute|sent recently|try again in|locked|lockout/.test(m))
     return 'Too many tries. Please wait a little, then try again.'
+  if (/server error/.test(m)) {
+    const code = raw.match(/\(code: ([A-Z0-9-]+)\)/)?.[1]
+    return `Something went wrong on our side. Please try again.${code ? ` (code: ${code})` : ''}`
+  }
+  if (/too old \(over 30 minutes\)/.test(m)) return 'That verification link is too old (over 30 minutes). Send a fresh link once and set the password right after clicking it.'
+  if (/different email/.test(m)) return 'That link belongs to a different email. Send a fresh link to your admin email and click that one.'
+  if (/must not contain your email name/.test(m)) return 'Password must not contain your email name. Choose a different long phrase.'
   if (/expired|already used|invalid.*(link|invite|code)|invite not found/.test(m))
     return 'This link is expired or already used. Please ask for a fresh link.'
   if (/sign-in details do not match|invalid login|wrong password|password.*incorrect/.test(m))

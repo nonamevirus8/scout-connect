@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { API_URL } from '../lib/supabase'
 
 declare global {
@@ -18,6 +18,7 @@ export const turnstileConfigured = Boolean(SITE_KEY)
  * changing `resetKey` (via React `key`) to get a fresh widget after use. */
 export default function Turnstile({ onToken }: { onToken: (t: string | null) => void }) {
   const ref = useRef<HTMLDivElement>(null)
+  const [status, setStatus] = useState<'verifying' | 'verified' | 'retrying'>('verifying')
   const cb = useRef(onToken)
   cb.current = onToken
 
@@ -31,15 +32,19 @@ export default function Turnstile({ onToken }: { onToken: (t: string | null) => 
       ref.current.innerHTML = ''
       widgetId = window.turnstile.render(ref.current, {
         sitekey: SITE_KEY,
-        // Invisible unless Cloudflare needs interaction; the widget
-        // sits at the bottom of the matching screen, never its own page.
-        appearance: 'interaction-only',
-        callback: (t: string) => cb.current(t),
-        'expired-callback': () => { cb.current(null); if (widgetId) window.turnstile?.reset(widgetId) },
-        'timeout-callback': () => { cb.current(null); if (widgetId) window.turnstile?.reset(widgetId) },
+        // Owner 2027-01-01: the Cloudflare verify box must be VISIBLE
+        // in the gap at the bottom of the matching screen (it was
+        // interaction-only/invisible, leaving a big empty space).
+        // Compact professional box, never its own page.
+        appearance: 'always',
+        size: 'normal',
+        callback: (t: string) => { setStatus('verified'); cb.current(t) },
+        'expired-callback': () => { setStatus('verifying'); cb.current(null); if (widgetId) window.turnstile?.reset(widgetId) },
+        'timeout-callback': () => { setStatus('retrying'); cb.current(null); if (widgetId) window.turnstile?.reset(widgetId) },
         // A transient challenge error must not leave the widget stuck on
         // "Verifying…" forever: reset it so a fresh token is issued.
         'error-callback': () => {
+          setStatus('retrying')
           cb.current(null)
           retryTimer = window.setTimeout(() => { if (!cancelled && widgetId) window.turnstile?.reset(widgetId) }, 1500)
         },
@@ -61,7 +66,7 @@ export default function Turnstile({ onToken }: { onToken: (t: string | null) => 
     s.async = true
     s.dataset.turnstile = '1'
     s.onload = render
-    s.onerror = () => cb.current(null)
+    s.onerror = () => { setStatus('retrying'); cb.current(null) }
     document.head.appendChild(s)
     return cleanup
   }, [])
@@ -73,7 +78,16 @@ export default function Turnstile({ onToken }: { onToken: (t: string | null) => 
       </p>
     )
   }
-  return <div ref={ref} className="turnstile" aria-label="Bot verification" />
+  return (
+    <div className="turnstile-wrap">
+      <div ref={ref} className="turnstile" aria-label="Cloudflare verification" />
+      <p className="turnstile-status" role="status">
+        {status === 'verified' ? '✓ Verified — matching starts automatically'
+          : status === 'retrying' ? 'Verification hit a snag — retrying…'
+          : 'Verifying with Cloudflare…'}
+      </p>
+    </div>
+  )
 }
 
 /** Verify a queue-entry token server-side (Worker holds the secret key). */

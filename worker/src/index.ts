@@ -57,7 +57,7 @@
 // Cron (wrangler.toml): Mondays 00:05 UTC refresh_unit_leaderboard().
 
 import { AI_MODEL, decide, parseGuard, ruleCheck } from './moderation'
-import { argon2id, argon2Verify } from 'hash-wasm/dist/index.esm.js'
+import { argon2Verify } from 'hash-wasm/dist/index.esm.js'
 
 interface AiBinding { run(model: string, input: unknown): Promise<unknown> }
 
@@ -166,8 +166,8 @@ function json(req: Request, env: Env, body: unknown, status = 200): Response {
   })
 }
 
-function fail(req: Request, env: Env, message: string, status: number): Response {
-  return json(req, env, { ok: false, error: message }, status)
+function fail(req: Request, env: Env, message: string, status: number, code?: string): Response {
+  return json(req, env, { ok: false, error: message, ...(code ? { code } : {}) }, status)
 }
 
 // ------------------------------------------------------------- Supabase
@@ -385,10 +385,19 @@ async function pbkdf2Hex(password: string, saltHex: string, iterations: number):
     key, 256)
   return bytesToHex(new Uint8Array(bits))
 }
-async function argon2Hash(password: string): Promise<string> {
-  return argon2id({ password, salt: crypto.getRandomValues(new Uint8Array(16)),
-    parallelism: 1, iterations: ARGON2_ITERATIONS, memorySize: ARGON2_MEMORY_KIB,
-    hashLength: 32, outputType: 'encoded' })
+// Password hashing for NEW records: native WebCrypto PBKDF2.
+// hash-wasm Argon2id (19 MiB, ~100 ms CPU) exceeded the Worker CPU
+// budget during owner password set -> unhandled 500 -> generic
+// frontend fallback (owner screenshot 2027-01-01 18:31).
+// CRITICAL Workers ceiling: deriveBits PBKDF2 iterations >100000
+// throws NotSupportedError in production workerd (local Node does
+// not enforce it) — 210000 shipped 2027-01-01 and password set
+// 500'd again (owner screenshot 18:48). 100000 is the platform max.
+const PBKDF2_ITERATIONS = 100000
+async function hashPassword(password: string): Promise<{hash:string;salt:string;iterations:number;algo:string}> {
+  const salt = bytesToHex(crypto.getRandomValues(new Uint8Array(16)))
+  return { hash: await pbkdf2Hex(password, salt, PBKDF2_ITERATIONS),
+    salt, iterations: PBKDF2_ITERATIONS, algo: 'PBKDF2-SHA256' }
 }
 async function passwordHashOk(password: string, encodedOrHash: string,
   algo: string | undefined, salt: string | undefined, iterations: number | undefined): Promise<boolean> {
@@ -397,8 +406,13 @@ async function passwordHashOk(password: string, encodedOrHash: string,
     try { return await argon2Verify({ password, hash: encodedOrHash }) } catch { return false }
   }
   if (!salt) return false
-  return timingSafeEqualHex(
-    await pbkdf2Hex(password, salt, iterations ?? SUPER_PBKDF2_ITERATIONS), encodedOrHash)
+  // A stored count above the Workers ceiling can never verify here;
+  // fail closed instead of throwing a 500 (needs password reset).
+  if ((iterations ?? SUPER_PBKDF2_ITERATIONS) > 100000) return false
+  try {
+    return timingSafeEqualHex(
+      await pbkdf2Hex(password, salt, iterations ?? SUPER_PBKDF2_ITERATIONS), encodedOrHash)
+  } catch { return false }
 }
 function timingSafeEqualHex(a: string, b: string): boolean {
   let diff = a.length ^ b.length
@@ -426,7 +440,7 @@ async function superPasswordOk(
 // a fresh OTP (<= 15 min), not an old lingering session.
 async function verifyOtpSession(
   env: Env, token: string, owner: string,
-): Promise<{ email: string; iat: number | null } | null> {
+): Promise<{ email: string; iat: number | null; reason?: string } | null> {
   if (!token || !env.SUPABASE_ANON_KEY) return null
   const u = await fetch(`${env.SUPABASE_URL}/auth/v1/user`, {
     headers: { apikey: env.SUPABASE_ANON_KEY,
@@ -434,7 +448,8 @@ async function verifyOtpSession(
   }).catch(() => null)
   if (!u?.ok) return null
   const user = await u.json().catch(() => null) as { email?: string } | null
-  if (!user || normEmail(user.email) !== owner) return null
+  if (!user) return null
+  if (normEmail(user.email) !== owner) return { email: '', iat: null, reason: 'email_mismatch' }
   let iat: number | null = null
   try {
     const payload = JSON.parse(atob(
@@ -545,7 +560,7 @@ async function adminIdentity(req: Request, env: Env): Promise<AdminIdentity | nu
     if (env.SUPER_ADMIN_2STEP === 'true') {
       const session = await verifyOtpSession(
         env, req.headers.get('x-admin-otp-token') ?? '', owner)
-      if (!session) return null
+      if (!session || session.reason) return null
     }
     return { role: 'system_admin', email: owner }
   }
@@ -568,7 +583,7 @@ async function adminIdentity(req: Request, env: Env): Promise<AdminIdentity | nu
   if (env.SUPER_ADMIN_2STEP === 'true') {
     const session = await verifyOtpSession(
       env, req.headers.get('x-admin-otp-token') ?? '', email)
-    if (!session) { await recordModeratorFailure(env, bucket); return null }
+    if (!session || session.reason) { await recordModeratorFailure(env, bucket); return null }
   }
   try { await env.CONFIG_KV?.delete(bucket) } catch {}
   return { role: account.role, email, staff_id: account.id }
@@ -980,11 +995,13 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
       // Set/reset demands a FRESH OTP session for the owner email.
       const session = await verifyOtpSession(
         env, req.headers.get('x-admin-otp-token') ?? '', owner)
-      const fresh = session?.iat != null &&
-        Math.floor(Date.now() / 1000) - session.iat <= 900
-      if (!session || !fresh) {
-        return fail(req, env, 'Verify a fresh email code first, then set your password.', 401)
-      }
+      const age = session?.iat != null ? Math.floor(Date.now() / 1000) - session.iat : null
+      if (session?.reason === 'email_mismatch')
+        return fail(req, env, 'That link belongs to a different email. Send a fresh link to your admin email and click that one.', 403)
+      if (!session)
+        return fail(req, env, 'That verification link expired or was already used. Send a fresh link once, click it, then set the password within 30 minutes.', 401, 'PW-LINK')
+      if (age == null || age > 1800)
+        return fail(req, env, 'That verification link is too old (over 30 minutes). Send a fresh link once and set the password right after clicking it.', 401, 'PW-OLD')
       const password = typeof body.password === 'string' ? body.password : ''
       if (password.length < 12 || password.length > 128) {
         return fail(req, env, 'Password must be 12-128 characters. A long phrase you remember is best.', 400)
@@ -994,10 +1011,11 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
       }
       if (!env.CONFIG_KV) return fail(req, env, 'Password storage (CONFIG_KV) is not bound yet.', 503)
       const nowIso = new Date().toISOString()
+      const hashed = await hashPassword(password)
       const next: SuperPassword = {
-        email: owner, salt: '',
-        hash: await argon2Hash(password),
-        iterations: ARGON2_ITERATIONS, algo: 'Argon2id',
+        email: owner, salt: hashed.salt,
+        hash: hashed.hash,
+        iterations: hashed.iterations, algo: hashed.algo,
         created_at: record?.created_at ?? nowIso, updated_at: nowIso,
       }
       await env.CONFIG_KV.put(SUPER_PASSWORD_KEY, JSON.stringify(next))
@@ -1068,15 +1086,18 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
     if (!email) return fail(req, env, 'A valid staff email is required.', 400)
     if (url.pathname.endsWith('/reset-set')) {
       const session = await verifyOtpSession(env, req.headers.get('x-admin-otp-token') ?? '', email)
-      const fresh = session?.iat != null && Math.floor(Date.now() / 1000) - session.iat <= 900
-      if (!session || !fresh) return fail(req, env, 'Click a fresh verification link in your email first.', 401)
+      const age = session?.iat != null ? Math.floor(Date.now() / 1000) - session.iat : null
+      if (session?.reason === 'email_mismatch') return fail(req, env, 'That link belongs to a different email.', 403)
+      if (!session) return fail(req, env, 'That verification link expired or was already used. Send a fresh link once.', 401)
+      if (age == null || age > 1800) return fail(req, env, 'That verification link is too old (over 30 minutes). Send a fresh link once.', 401)
       const password = typeof body.password === 'string' ? body.password : ''
       if (password.length < 12 || password.length > 128)
         return fail(req, env, 'Password must be 12-128 characters.', 400)
       const list = await loadStaff(env); const acct = list.find((m) => m.email === email)
       if (!acct || acct.status !== 'active') return fail(req, env, 'Staff account not found or suspended.', 403)
-      acct.pw_salt = ''; acct.pw_iterations = ARGON2_ITERATIONS; acct.pw_algo = 'Argon2id'
-      acct.pw_hash = await argon2Hash(password); acct.updated_at = new Date().toISOString()
+      const hashed = await hashPassword(password)
+      acct.pw_salt = hashed.salt; acct.pw_iterations = hashed.iterations; acct.pw_algo = hashed.algo
+      acct.pw_hash = hashed.hash; acct.updated_at = new Date().toISOString()
       await saveStaff(env, list)
       await audit(env, { role: acct.role, email }, 'staff.password-reset', email, 'ok', req)
       return json(req, env, { ok: true, note: 'Password reset. Sign in with email + password + verification link.' })
@@ -1131,10 +1152,11 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
     }
     const password = typeof body.password==='string'?body.password:''
     if (password.length < 12 || password.length > 128) return fail(req, env, 'Password must be 12-128 characters.', 400)
-    acct.pw_salt = ''
-    acct.pw_iterations = ARGON2_ITERATIONS
-    acct.pw_algo = 'Argon2id'
-    acct.pw_hash = await argon2Hash(password)
+    const hashed = await hashPassword(password)
+    acct.pw_salt = hashed.salt
+    acct.pw_iterations = hashed.iterations
+    acct.pw_algo = hashed.algo
+    acct.pw_hash = hashed.hash
     acct.status='active'; delete acct.invite_hash; delete acct.invite_expires
     acct.updated_at=new Date().toISOString(); await saveStaff(env,list)
     try { await env.CONFIG_KV?.delete(bucket) } catch {}
@@ -1702,7 +1724,7 @@ export default {
       if (msg === 'Request body too large.' || msg === 'Expected a JSON object body.')
         return fail(req, env, msg, 400)
       console.error('worker error', msg)
-      return fail(req, env, 'Server error. Please try again.', 500)
+      return fail(req, env, 'Server error. Please try again.', 500, 'SRV-500')
     }
   },
 

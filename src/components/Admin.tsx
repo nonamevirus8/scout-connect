@@ -124,8 +124,8 @@ export default function Admin() {
               ...(otp ? { 'x-admin-otp-token': otp } : {}) }) },
       body: body ? JSON.stringify(body) : undefined,
     })
-    const data = (await r.json().catch(() => ({}))) as { error?: string }
-    if (!r.ok) throw new Error(data.error ?? 'That action could not be completed. Please try again.')
+    const data = (await r.json().catch(() => ({}))) as { error?: string; code?: string }
+    if (!r.ok) throw new Error(`${data.error ?? 'That action could not be completed. Please try again.'}${data.code ? ` (code: ${data.code})` : ''}`)
     return data as Record<string, unknown>
   }
 
@@ -167,10 +167,26 @@ export default function Admin() {
       otpTokenRef.current = token
       setOtpToken(token)
       setOtpSent(true)
+      try { sessionStorage.setItem('sc-admin-otp', JSON.stringify({ t: token, at: Date.now() })) } catch { /* memory only */ }
       const savedEmail = sessionStorage.getItem('sc-admin-email'); if (savedEmail) setEmail(savedEmail)
       setNote('✅ Email verified! Now do the last step below.')
       window.history.replaceState(null, '', window.location.pathname)
     }
+  }, [])
+
+  // Restore a verified-link token after reload (30 min, same tab
+  // session only) so password set does not silently lose it.
+  useEffect(() => {
+    if (otpTokenRef.current) return
+    try {
+      const raw = sessionStorage.getItem('sc-admin-otp')
+      if (!raw) return
+      const saved = JSON.parse(raw) as { t?: string; at?: number }
+      if (saved.t && saved.at && Date.now() - saved.at <= 30 * 60 * 1000) {
+        otpTokenRef.current = saved.t; setOtpToken(saved.t); setOtpSent(true)
+        const savedEmail = sessionStorage.getItem('sc-admin-email'); if (savedEmail) setEmail(savedEmail)
+      } else sessionStorage.removeItem('sc-admin-otp')
+    } catch { /* ignore */ }
   }, [])
 
   // Staff invite link: /staff-invite#email=…&code=… (copyable
@@ -256,8 +272,9 @@ export default function Admin() {
       setKey(newPassword)
       setNewPassword(''); setConfirmPassword('')
       setPasswordSet(true); setAuthMode('login')
+      try { sessionStorage.removeItem('sc-admin-otp') } catch { /* ignore */ }
       setNote('Your Super Admin password is set. Loading…')
-      await load()
+      try { await load() } catch { setNote('Password is set ✅ Now sign in with email + password + a fresh verification link.') }
     } catch (e) {
       setError(errorMessage(e, 'Could not set the password. Send a fresh verification link and try again.'))
       setBusy(false)

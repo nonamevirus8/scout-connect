@@ -514,7 +514,7 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
 
   /* ---- searching ---- */
   const stopSearching = useCallback(async (leaveQueue: boolean) => {
-    if (searchTimer.current) { window.clearInterval(searchTimer.current); searchTimer.current = null }
+    if (searchTimer.current) { window.clearTimeout(searchTimer.current); searchTimer.current = null }
     setSearching(false)
     if (leaveQueue && supabase) await supabase.rpc('leave_queue')
   }, [])
@@ -529,7 +529,7 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
       if (live && !error) setOnline(parsePublicStats(data).scoutsOnline)
     })
     load()
-    const id = window.setInterval(load, 10000)
+    const id = window.setInterval(load, 5000)
     return () => { live = false; window.clearInterval(id) }
   }, [match?.matchId])
 
@@ -619,10 +619,27 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
       void supabase.removeChannel(ch)
       return
     }
-    searchTimer.current = window.setInterval(() => {
-      void tryMatch().then((hit) => { if (hit) void supabase?.removeChannel(ch) })
-        .catch((e) => setError(errorMessage(e, 'Matching hiccup — still trying…')))
-    }, 3000)
+    // Fast pairing (owner 2027-01-01): the waiter must pair the
+    // moment another Scout comes online. Realtime INSERT notify is
+    // filtered out (matches RLS resolves identity from the
+    // x-device-token header, which the websocket does not carry),
+    // so polling is the real path — poll every 700ms at first
+    // (was 3000ms), easing off only on a long quiet wait.
+    const startedAt = Date.now()
+    let inFlight = false
+    const tick = () => {
+      const waited = Date.now() - startedAt
+      const delay = waited < 60000 ? 700 : waited < 180000 ? 1500 : 3000
+      searchTimer.current = window.setTimeout(() => {
+        if (inFlight) { tick(); return }
+        inFlight = true
+        void tryMatch()
+          .then((hit) => { if (hit) void supabase?.removeChannel(ch); else tick() })
+          .catch((e) => { setError(errorMessage(e, 'Matching hiccup — still trying…')); tick() })
+          .finally(() => { inFlight = false })
+      }, delay)
+    }
+    tick()
   }
 
   // Owner flow 2026-12-31: Start chatting -> verification -> matching/chat.
@@ -740,7 +757,7 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
 
   /* ---- render: matching interface; verification only at its bottom.
    * No separate quick-check page: the matching screen shows at once,
-   * the (usually invisible) Turnstile sits under it, and matching
+   * the visible Cloudflare verify box sits under it, and matching
    * starts automatically the moment verification passes. ---- */
   if (!match) {
     return (
@@ -761,6 +778,9 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
               Keep waiting, or cancel and come back at a busier time.
               We will not invent a partner for you.
             </p>
+          )}
+          {searching && (
+            <p className="turnstile-status" role="status">✓ Verified by Cloudflare — pairing you with a random online Scout…</p>
           )}
           {!searching && (
             <div className="matching-verify">

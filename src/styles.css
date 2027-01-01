@@ -932,3 +932,19 @@ input,select,textarea{font:inherit}
   .field input,.field select,.field textarea{width:100%;max-width:100%}
 }
 .msg-retry{background:none;border:none;color:#c0392b;font:inherit;cursor:pointer;padding:0;text-decoration:underline}
+
+/* Visible Cloudflare verify box (owner 2027-01-01): compact, centered,
+   no huge empty gap on the matching screen */
+.turnstile-wrap{display:grid;justify-items:center;gap:6px;width:100%}
+.turnstile-wrap .turnstile{margin:0;min-height:65px}
+.turnstile-status{margin:0;font-size:.85rem;color:var(--text-body);text-align:center}
+.matching-wait{gap:8px}
+.matching-cancel{margin-top:8px}
+@media(max-width:380px){.turnstile-wrap .turnstile{transform:scale(.92);transform-origin:center}}
+/* Matching performance (owner 2027-01-01: fast loading, no lag):
+   ring animation is transform/opacity only (GPU compositor, no
+   repaint); reserved verify-box space = zero layout shift. */
+.matching-ring{contain:layout paint}
+.ring-outer,.ring-inner{will-change:transform}
+.turnstile-wrap{min-height:92px}
+.matching-verify{min-height:118px;align-content:start}

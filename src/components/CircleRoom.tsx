@@ -66,9 +66,12 @@ export default function CircleRoom({ pseudonym, country, meetPref = 'worldwide',
   useEffect(() => {
     if (!joined) return
     void refresh()
-    const id = window.setInterval(() => void refresh(), 2500)
+    // Fast group pairing: poll 1s while waiting for the group to
+    // fill, 2.5s once chatting (message refresh).
+    const id = window.setInterval(() => void refresh(),
+      view?.status === 'group' ? 2500 : 1000)
     return () => window.clearInterval(id)
-  }, [joined, refresh])
+  }, [joined, refresh, view?.status])
   useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }) },
     [view?.group?.messages.length])
 

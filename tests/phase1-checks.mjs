@@ -194,8 +194,8 @@ ok('real online counts', roverChat.includes("rpc('public_stats')") && readFileSy
 const workerPw = readFileSync('worker/src/index.ts','utf8')
 const adminPw = readFileSync('src/components/Admin.tsx','utf8')
 ok('super password status endpoint', workerPw.includes('/api/admin/super-password/status') && adminPw.includes('super-password/status'))
-ok('super password set endpoint fresh otp', workerPw.includes('/api/admin/super-password/set') && workerPw.includes('Verify a fresh email code first') && workerPw.includes('<= 900'))
-ok('super password Argon2id hash KV only, PBKDF2 legacy verify', workerPw.includes("algo: 'Argon2id'") && workerPw.includes('argon2Verify') && workerPw.includes('super_admin_password_v1') && !workerPw.includes('password: next'))
+ok('super password set endpoint fresh otp', workerPw.includes('/api/admin/super-password/set') && workerPw.includes('too old (over 30 minutes)') && workerPw.includes('age > 1800') && workerPw.includes('email_mismatch'))
+ok('super password native PBKDF2 hash KV only, Argon2 legacy verify', workerPw.includes("'PBKDF2-SHA256'") && workerPw.includes('PBKDF2_ITERATIONS = 100000') && workerPw.includes('argon2Verify') && workerPw.includes('super_admin_password_v1') && !workerPw.includes('password: next'))
 ok('legacy admin key retired after password set', workerPw.includes('legacy ADMIN_KEY sign-in is RETIRED') && workerPw.includes('superPasswordOk(req, env, owner, provided, passwordRecord)'))
 ok('otp purposes login/setup/reset + rate limit', workerPw.includes("['login', 'setup', 'reset']") && workerPw.includes('otpSendAllowed') && workerPw.includes('super_otp_send_cooldown'))
 ok('login otp requires password first', workerPw.includes('Enter your Super Admin password first.'))
@@ -216,7 +216,7 @@ ok('security: worker never echoes owner email / generic mismatch', !workerPw.inc
 ok('security: headers CSP+nosniff+frame+permissions', headersSrc.includes('Content-Security-Policy') && headersSrc.includes('X-Content-Type-Options: nosniff') && headersSrc.includes('X-Frame-Options: DENY') && headersSrc.includes('Permissions-Policy'))
 ok('security: api nosniff + internal errors not leaked', workerPw.includes("'x-content-type-options': 'nosniff'") && workerPw.includes('Server error. Please try again.') && circleWorkerSrc.includes('safeEqual') && circleWorkerSrc.includes("'cache-control': 'no-store'"))
 
-ok('verification bottom of matching, no separate page', roverChat.includes('matching-verify') && circleRoom.includes('matching-verify') && !roverChat.includes('One quick check') && !circleRoom.includes('One quick check') && readFileSync('src/components/Turnstile.tsx','utf8').includes("appearance: 'interaction-only'"))
+ok('verification bottom of matching, no separate page', roverChat.includes('matching-verify') && circleRoom.includes('matching-verify') && !roverChat.includes('One quick check') && !circleRoom.includes('One quick check') && readFileSync('src/components/Turnstile.tsx','utf8').includes("appearance: 'always'"))
 
 ok('polish: smaller theme toggle + button discipline', css.includes('.theme-pill{min-height:34px') && css.includes('button discipline') && uiSrc.includes('☾ Dark'))
 ok('nav shortcuts + active page', uiSrc.includes("['/about', 'About']") && uiSrc.includes("aria-current={path === href ? 'page'") && app.includes('path={path}'))
