@@ -196,15 +196,49 @@ export function parseScoutRoom(data: unknown): ScoutRoomInfo | null {
   }
 }
 
-export function errorMessage(e: unknown, fallback = 'Something went wrong. Please try again.'): string {
+function rawErrorText(e: unknown): string {
   if (e instanceof Error && e.message) return e.message
   if (e && typeof e === 'object' && 'message' in e) {
     const m = (e as { message?: unknown }).message
-    if (typeof m === 'string' && m) return m
+    if (typeof m === 'string') return m
   }
+  return ''
+}
+
+/** User-facing errors are always friendly: raw API/database/stack text
+ *  is mapped to a simple message and never shown on the website. */
+export function errorMessage(e: unknown, fallback = 'Something went wrong. Please try again.'): string {
+  const raw = rawErrorText(e).trim()
+  if (!raw) return fallback
+  const m = raw.toLowerCase()
+  if (/banned|suspended|account.*restricted/.test(m))
+    return 'Your access is restricted right now. Please contact Support if you think this is a mistake.'
+  if (/too many|rate.?limit|wait a minute|sent recently|try again in|locked|lockout/.test(m))
+    return 'Too many tries. Please wait a little, then try again.'
+  if (/expired|already used|invalid.*(link|invite|code)|invite not found/.test(m))
+    return 'This link is expired or already used. Please ask for a fresh link.'
+  if (/sign-in details do not match|invalid login|wrong password|password.*incorrect/.test(m))
+    return 'Sign-in details do not match. Please check and try again.'
+  if (/passwords do not match/.test(m)) return 'The two passwords do not match. Type the same password twice.'
+  if (/password must be at least/.test(m)) return 'Password must be at least 12 characters. A long phrase you remember is best.'
+  if (/bot check|verification|turnstile|captcha/.test(m))
+    return 'Please complete the quick verification, then try again.'
+  if (/maintenance|chat is paused|paused by admin|new conversations are paused/.test(m))
+    return 'Chat is briefly paused. Please try again soon.'
+  if (/report limit|reports per day/.test(m))
+    return 'You have reached today’s report limit. If someone is in danger, contact a trusted adult or local emergency services now.'
+  if (/failed to fetch|network|connection|offline|timed out|timeout/.test(m))
+    return 'Connection problem. Please check your internet and try again.'
+  if (/only system admin|only super admin|not allowed|permission|forbidden|unauthorized|admin sign-in required/.test(m))
+    return 'You do not have permission for this action.'
+  if (/valid email|enter a valid|https:\/\//.test(m) && !/http \d|api|worker|supabase/.test(m)) return raw
+  // Short, plain sentences from our own friendly server messages may pass;
+  // anything technical-looking falls back to the simple message.
+  const technical = /http \d|\bapi\b|worker|supabase|vite_|rpc|sql|postgres|stack|fetch|backend|configured|llama|kv\b|exception|undefined|null|json|token|secret|database|server error|internal/
+  if (!technical.test(m) && raw.length <= 180 && /^[A-Z]/.test(raw)) return raw
   return fallback
 }
 
 export function isBannedError(e: unknown): boolean {
-  return /banned|ban\b|suspended/i.test(errorMessage(e, ''))
+  return /banned|ban\b|suspended/i.test(rawErrorText(e))
 }

@@ -69,8 +69,7 @@ export default function Turnstile({ onToken }: { onToken: (t: string | null) => 
   if (!SITE_KEY) {
     return (
       <p className="notice" role="alert">
-        Bot check is not configured yet (VITE_TURNSTILE_SITE_KEY + Worker).
-        This action stays blocked until it is set up — we do not skip the check.
+        Verification is unavailable right now. Please try again soon.
       </p>
     )
   }
@@ -79,7 +78,7 @@ export default function Turnstile({ onToken }: { onToken: (t: string | null) => 
 
 /** Verify a queue-entry token server-side (Worker holds the secret key). */
 export async function verifyTurnstileToken(token: string): Promise<void> {
-  if (!API_URL) throw new Error('Bot-check server (VITE_API_URL Worker) is not configured yet.')
+  if (!API_URL) throw new Error('Verification is unavailable right now. Please try again soon.')
   const r = await fetch(`${API_URL}/api/turnstile/verify`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },

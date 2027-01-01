@@ -265,7 +265,7 @@ export default function App() {
     if (!privacyTerms) { setEntryError('Please accept the Privacy Policy and Terms & Conditions.'); return }
     if (pool === 'scout') { setInCircle(true); return } // Circle Worker queue (exactly 5, AI)
     if (!supabase || !backendConnected) {
-      setEntryError('The chat backend is not connected here yet, so entry is paused. Nothing was submitted.')
+      setEntryError('Chat is unavailable right now. Please try again soon. Nothing was submitted.')
       return
     }
     setVerifying(true)
@@ -364,8 +364,8 @@ export default function App() {
       </section>
       <Card label="Scout Strangers entry">
         <h2>Start anonymous chat</h2>
-        {!backendConnected && <Notice><strong>Backend not connected.</strong>{' '}
-          The chat backend is not connected here yet, so entry is paused — nothing was submitted.</Notice>}
+        {!backendConnected && <Notice><strong>Chat is unavailable right now.</strong>{' '}
+          Please try again soon — nothing was submitted.</Notice>}
         {entryError && <Notice kind="error">{entryError}</Notice>}
         <form onSubmit={(e) => enterDirect(e, 'rover')} noValidate>
           <MeetPreferencePicker value={meetPref} interests={interests}
@@ -446,9 +446,8 @@ export default function App() {
       {chatGate && <Notice>{chatGate}</Notice>}
       {jamboree.on && <p className="jamboree-banner" role="status">Jamboree Mode is on
         {jamboree.tag ? ` — event: ${jamboree.tag}` : ''}.</p>}
-      {!backendConnected && <Notice><strong>Backend not connected.</strong>{' '}
-        The chat backend is not connected here yet, so entry and chat are paused.
-        We never display fake numbers or fake peers.</Notice>}
+      {!backendConnected && <Notice><strong>Chat is unavailable right now.</strong>{' '}
+        Please try again soon.</Notice>}
       <div className="match-cards home-cards">
         <Card label="Scout Strangers">
           <h2><span className="card-icon mint" aria-hidden="true">💬</span> Scout Strangers</h2>

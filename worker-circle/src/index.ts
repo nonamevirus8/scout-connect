@@ -175,7 +175,9 @@ export class CircleDO {
           .filter((m) => m.heldUntil && m.heldUntil > now)
           .map((m) => ({ id: m.id, pseudonym: m.pseudonym, country: m.country, held_until: m.heldUntil }))
         return json(req, { ok: true, reports, held,
-          groups: Object.values(this.state.groups).map((g) => ({ id: g.id, members: g.memberIds.length, created_at: g.createdAt })),
+          groups: Object.values(this.state.groups).map((g) => ({ id: g.id, members: g.memberIds.length,
+            created_at: g.createdAt, replacement_pending: g.replacementPending,
+            member_names: g.memberIds.map((mid) => this.state.members[mid]?.pseudonym ?? 'A Scout') })),
           queue_count: this.state.queue.length })
       }
       if (url.pathname === '/circle/admin/release-hold' && req.method === 'POST') {
@@ -194,6 +196,18 @@ export class CircleDO {
         if (!found) return json(req, { ok: false, error: 'Report not found.' }, 404)
         await this.save()
         return json(req, { ok: true, resolved: rid })
+      }
+      if (url.pathname === '/circle/admin/close-group' && req.method === 'POST') {
+        const gid = String(abody.group_id ?? '')
+        const g = this.state.groups[gid]
+        if (!g) return json(req, { ok: false, error: 'Group not found.' }, 404)
+        for (const mid of g.memberIds) {
+          const m = this.state.members[mid]
+          if (m) { m.groupId = null; m.queuedAt = null }
+        }
+        delete this.state.groups[gid]
+        await this.save()
+        return json(req, { ok: true, closed: gid })
       }
       return json(req, { ok: false, error: 'Not found' }, 404)
     }
@@ -250,7 +264,9 @@ export class CircleDO {
       // AI moderation BEFORE the message is stored/broadcast.
       const rule = ruleCheck(text)
       let guard = null; let aiStatus = 'unavailable_rules_only'
-      if (this.env.AI) {
+      const aiBotOn = req.headers.get('x-ai-bot-enabled') !== 'false'
+      if (!aiBotOn) aiStatus = 'disabled_by_admin_rules_only'
+      else if (this.env.AI) {
         try {
           const raw = await this.env.AI.run(AI_MODEL, {
             messages: [{ role: 'user', content: text }],
@@ -349,17 +365,29 @@ export default {
     if (url.pathname === '/health')
       return json(req, { ok: true, service: 'scout-circle-staging', group_size: GROUP_SIZE, ai_binding: Boolean(env.AI), consent_policy: env.REPLACEMENT_CONSENT === 'unanimous' ? 'unanimous' : 'majority' })
     if (!url.pathname.startsWith('/circle/')) return json(req, { ok: false, error: 'Not found' }, 404)
+    // Chat Control Center gate (server-side, all sessions): join is a
+    // new conversation; message/react stop when global chat or
+    // maintenance is off; AI Bot toggle switches Circle moderation
+    // to rules-only. Config fetch failure fails open (availability),
+    // matching the previous join behaviour.
+    let aiBotEnabled = true
+    if (req.method === 'POST' && ['/circle/join','/circle/message','/circle/react'].includes(url.pathname)) {
+      try {
+        const cfgUrl = (env.TURNSTILE_VERIFY_URL ?? 'https://scout-connect-api-staging.rubo.workers.dev/api/turnstile/verify').replace('/api/turnstile/verify','/api/public-config')
+        const cfg = await fetch(cfgUrl).then(r=>r.ok?r.json():null).catch(()=>null) as {chat_controls?:{live_chat?:boolean;new_conversation?:boolean;ai_bot?:boolean;maintenance?:boolean;message?:string}}|null
+        const c = cfg?.chat_controls
+        if (c) {
+          aiBotEnabled = c.ai_bot !== false
+          const blocked = c.maintenance || c.live_chat === false ||
+            (url.pathname === '/circle/join' && c.new_conversation === false)
+          if (blocked)
+            return json(req, { ok:false, error: c.message || 'Chat is briefly paused. Please try again soon.' }, 503)
+        }
+      } catch { /* fail open on config fetch error */ }
+    }
     // Bot check on join, verified by the existing staging API Worker
     // (its Turnstile secret never leaves that Worker).
     if (url.pathname === '/circle/join' && req.method === 'POST') {
-      // Chat Control Center gate (server-side, all sessions).
-      try {
-        const cfgUrl = (env.TURNSTILE_VERIFY_URL ?? 'https://scout-connect-api-staging.rubo.workers.dev/api/turnstile/verify').replace('/api/turnstile/verify','/api/public-config')
-        const cfg = await fetch(cfgUrl).then(r=>r.ok?r.json():null).catch(()=>null) as {chat_controls?:{live_chat?:boolean;new_conversation?:boolean;maintenance?:boolean;message?:string}}|null
-        const c = cfg?.chat_controls
-        if (c && (c.maintenance || c.live_chat===false || c.new_conversation===false))
-          return json(req, { ok:false, error: c.message || 'Chat is briefly paused. Please try again soon.' }, 503)
-      } catch { /* fail open on config fetch error */ }
 
       const testOk = Boolean(env.TEST_KEY) && safeEqual(req.headers.get('x-circle-test-key') ?? '', env.TEST_KEY as string)
       if (!testOk) {
@@ -387,6 +415,11 @@ export default {
       }
     }
     const stub = env.CIRCLE.get(env.CIRCLE.idFromName('circle-global'))
+    if (url.pathname === '/circle/message' && req.method === 'POST') {
+      const headers = new Headers(req.headers)
+      headers.set('x-ai-bot-enabled', aiBotEnabled ? 'true' : 'false')
+      return stub.fetch(new Request(req.url, { method: 'POST', headers, body: await req.text() }))
+    }
     return stub.fetch(req)
   },
 }

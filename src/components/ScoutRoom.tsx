@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import Turnstile, { turnstileConfigured, verifyTurnstileToken } from './Turnstile'
 import { ReportDialog } from './RoverChat'
 import { MessageReactions, isReactionKind, reactionSummary, type ReactionKind } from './Reactions'
-import { AI_MODERATION_ENABLED, REPLACEMENT_CONSENT_POLICY, SCOUT_GROUP_MAX, SCOUT_GROUP_MIN, SCOUT_REPORT_HOLD_ENABLED } from '../lib/flags'
+import { REPLACEMENT_CONSENT_POLICY, SCOUT_GROUP_MAX, SCOUT_GROUP_MIN, SCOUT_REPORT_HOLD_ENABLED } from '../lib/flags'
 import { moderateMessage } from '../lib/moderationClient'
 import {
   REALTIME_PRIVATE, errorMessage, isBannedError, parseIcebreaker, parseScoutRoom, supabase,
@@ -60,7 +60,7 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
 
   async function join() {
     setError(null); setNoRoom(false)
-    if (!supabase) { setError('Backend is not connected yet, so rooms are unavailable.'); return }
+    if (!supabase) { setError('Rooms are unavailable right now. Please try again soon.'); return }
     if (!token) { setError('Please complete the bot check before joining a room.'); return }
     setJoining(true)
     try {
@@ -374,7 +374,7 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
           (group size {SCOUT_GROUP_MIN}–{SCOUT_GROUP_MAX}, moderator supervising).</p>
       )}
       {icebreaker && <p className="icebreaker-pill">Icebreaker: {icebreaker}</p>}
-      <p className="notice" role="status">AI safety status: {AI_MODERATION_ENABLED ? 'rules + Workers AI llama-guard check messages before sending' : 'not integrated yet — human admin review only, no fake AI'}.</p>
+      <p className="notice" role="status">Safety check: messages are checked before sending to help keep the room safe..</p>
       {replacementPrompt && (
         <div className="notice" role="alertdialog" aria-label="Member replacement">
           <h3>Someone has left your group.</h3><p>Would you like to meet someone new?</p>

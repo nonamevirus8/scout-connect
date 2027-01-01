@@ -42,7 +42,7 @@ export function ReportDialog({ pool, matchId, roomId, reportedPseudonym, holdOnR
 
   async function submit() {
     setError(null)
-    if (!API_URL) { setError('Reporting server (VITE_API_URL Worker) is not configured yet, so this report cannot be sent. Please leave the chat and tell a trusted adult.'); return }
+    if (!API_URL) { setError('Reporting is unavailable right now. Please leave the chat and tell a trusted adult.'); return }
     if (!token) { setError('Please complete the bot check before sending the report.'); return }
     setBusy(true)
     try {
@@ -65,7 +65,7 @@ export function ReportDialog({ pool, matchId, roomId, reportedPseudonym, holdOnR
         if (r.status === 429) {
           throw new Error(data.error ?? 'You have reached the report limit (10 reports per day). Please try again tomorrow — if someone is in danger, contact a trusted adult or local emergency services now.')
         }
-        throw new Error(data.error ?? `Report failed (HTTP ${r.status}). Please try again.`)
+        throw new Error(data.error ?? 'Report failed. Please try again.')
       }
       setDone(true)
       onSubmitted?.()
@@ -172,6 +172,7 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
   const [menuOpen, setMenuOpen] = useState(false)
   const [savedNote, setSavedNote] = useState<string | null>(null)
   const [online, setOnline] = useState<number | null>(null)
+  const [chatPaused, setChatPaused] = useState<string | null>(null)
   const [msgReactions, setMsgReactions] = useState<Record<string, Record<string, string>>>({})
   const [pickerFor, setPickerFor] = useState<string | null>(null)
   const chan = useRef<ReturnType<NonNullable<typeof supabase>['channel']> | null>(null)
@@ -179,6 +180,22 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
   const credited = useRef(false)
   const bottomRef = useRef<HTMLDivElement>(null)
   const typingTimer = useRef<number | null>(null)
+
+  // Admin chat controls apply to open sessions too: global chat /
+  // maintenance pauses sending within 30 seconds (new-conversation
+  // off only blocks new matching, handled server-side).
+  useEffect(() => {
+    if (!API_URL) return
+    const check = () => fetch(`${API_URL}/api/public-config`, { cache: 'no-store' })
+      .then((r) => r.json())
+      .then((d: { chat_controls?: { live_chat?: boolean; maintenance?: boolean; message?: string } }) => {
+        const c = d.chat_controls
+        setChatPaused(c && (c.maintenance || c.live_chat === false)
+          ? (c.message || 'Chat is briefly paused. Please try again soon.') : null)
+      }).catch(() => {})
+    check(); const id = setInterval(check, 30000)
+    return () => clearInterval(id)
+  }, [])
 
   const elapsed = match ? Math.max(0, Math.floor((now - new Date(match.startedAt).getTime()) / 1000)) : 0
   const remaining = Math.max(0, CHAT_SECONDS - elapsed)
@@ -305,17 +322,26 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
 
   async function tryMatch(): Promise<boolean> {
     if (!supabase) return false
-    // Contract is find_match(p_country_filter); p_event_tag is only sent when
-    // Jamboree event filtering is active (preserved Rover Connect feature).
-    const args: Record<string, unknown> = {
-      p_country_filter: countryOnly ? member.country : null,
-    }
-    if (jamboree?.on && useEventFilter) args.p_event_tag = eventTag.trim() || jamboree.tag
-    const { data, error: err } = await supabase.rpc('find_match', args)
-    if (err) {
+    // Matching goes through the API Worker so Admin chat controls
+    // (global / new conversations / maintenance) gate it server-side
+    // on every attempt; the Worker forwards our device token to the
+    // find_match RPC, which still enforces pool/ban/block rules.
+    if (!API_URL) throw new Error('Matching is unavailable right now. Please try again soon.')
+    const r = await fetch(`${API_URL}/api/match/find`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-device-token': getDeviceToken() },
+      body: JSON.stringify({
+        country_filter: countryOnly ? member.country : null,
+        event_tag: jamboree?.on && useEventFilter ? (eventTag.trim() || jamboree.tag) : null,
+      }),
+    })
+    const payload = await r.json().catch(() => ({})) as { match?: unknown; error?: string }
+    if (!r.ok) {
+      const err = new Error(payload.error || 'Matching hiccup — please try again.')
       if (isBannedError(err)) { onBanned(); return true }
       throw err
     }
+    const data = payload.match ?? null
     const found = parseMatch(data)
     if (!found) return false
     // Enrich with partner details when find_match only returned an id.
@@ -336,7 +362,7 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
   const [autoBlocked, setAutoBlocked] = useState(false)
   async function startSearch(tok: string) {
     setError(null)
-    if (!supabase) { setError('Backend is not connected yet, so matching is unavailable.'); return }
+    if (!supabase) { setError('Matching is unavailable right now. Please try again soon.'); return }
     try {
       await verifyTurnstileToken(tok)
     } catch (e) {
@@ -394,7 +420,7 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
   /* ---- chat actions ---- */
   function send() {
     const text = draft.trim()
-    if (!text || !match || ended) return
+    if (!text || !match || ended || chatPaused) return
     const msg: Msg = { id: crypto.randomUUID(), mine: true, text: text.slice(0, 2000), at: Date.now() }
     setMessages((m) => [...m, msg])
     setDraft('')
@@ -402,7 +428,7 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
   }
 
   function sendStarter(text: string) {
-    if (!match || ended) return
+    if (!match || ended || chatPaused) return
     const msg: Msg = { id: crypto.randomUUID(), mine: true, text, at: Date.now() }
     setMessages((m) => [...m, msg])
     void chan.current?.send({ type: 'broadcast', event: 'msg', payload: { id: msg.id, text } })
@@ -563,6 +589,7 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
         </div>
       )}
       {error && <p className="notice error" role="alert">{error}</p>}
+      {chatPaused && !ended && <p className="notice" role="status">⏸ {chatPaused}</p>}
 
       {showNick && (
         <form className="row" onSubmit={(e) => { e.preventDefault(); saveNickname() }}>
@@ -648,11 +675,11 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
             onClick={() => void endChat('Your partner moved on to the next chat.', { next: true })}>Next</button>
           <label className="sr-only" htmlFor="rover-msg">Message</label>
           <input id="rover-msg" value={draft} maxLength={2000} autoComplete="off"
-            placeholder="Type a message..." onChange={(e) => {
+            placeholder={chatPaused ? 'Chat paused by admin' : 'Type a message...'} disabled={Boolean(chatPaused)} onChange={(e) => {
               setDraft(e.target.value)
               void chan.current?.send({ type: 'broadcast', event: 'typing', payload: {} })
             }} />
-          <button type="submit" className="send-btn" aria-label="Send message" disabled={!draft.trim()}>➤</button>
+          <button type="submit" className="send-btn" aria-label="Send message" disabled={!draft.trim() || Boolean(chatPaused)}>➤</button>
         </form>
       )}
 

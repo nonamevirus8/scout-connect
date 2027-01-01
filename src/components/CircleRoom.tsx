@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import Turnstile, { turnstileConfigured } from './Turnstile'
 import { getDeviceToken } from '../lib/deviceToken'
+import { errorMessage } from '../lib/supabase'
 import { MatchingWait } from './ui'
 import { MessageReactions, reactionSummary, type ReactionKind } from './Reactions'
 
@@ -86,7 +87,7 @@ export default function CircleRoom({ pseudonym, country, meetPref = 'worldwide',
 
   async function join(tok: string | null) {
     if (joiningRef.current) return
-    if (!CIRCLE_API_URL) { setError('Scout Circle backend is not connected in this build.'); setAutoBlocked(true); return }
+    if (!CIRCLE_API_URL) { setError('Scout Circle is unavailable right now. Please try again soon.'); setAutoBlocked(true); return }
     if (!tok && !checkedToday) return // still verifying — wait for the token
     joiningRef.current = true
     setJoining(true)
@@ -110,7 +111,7 @@ export default function CircleRoom({ pseudonym, country, meetPref = 'worldwide',
         setError(null); setRetrying(true)
       } else {
         setRetrying(false)
-        setError(e instanceof Error ? e.message : 'Could not join. Please try again.')
+        setError(errorMessage(e, 'Could not join. Please try again.'))
         setAutoBlocked(true)
       }
       setToken(null); setWidgetKey((k) => k + 1)
@@ -131,7 +132,7 @@ export default function CircleRoom({ pseudonym, country, meetPref = 'worldwide',
       setView(await circleApi('/circle/message', { text }))
       setDraft('')
     } catch (e) {
-      setNotice(e instanceof Error ? e.message : 'Message was not sent.')
+      setNotice(errorMessage(e, 'Message was not sent.'))
       void refresh()
     }
   }
@@ -149,7 +150,7 @@ export default function CircleRoom({ pseudonym, country, meetPref = 'worldwide',
       return { ...v, group: { ...v.group, messages } }
     })
     try { setView(await circleApi('/circle/react', { message_id: messageId, kind })) }
-    catch (e) { setNotice(e instanceof Error ? e.message : 'Reaction was not sent.'); void refresh() }
+    catch (e) { setNotice(errorMessage(e, 'Reaction was not sent.')); void refresh() }
   }
   async function leave() {
     try { await circleApi('/circle/leave', {}) } catch { /* leaving locally regardless */ }
@@ -167,14 +168,14 @@ export default function CircleRoom({ pseudonym, country, meetPref = 'worldwide',
     setSavedNote('Chat saved on this phone.'); setMenuOpen(false)
   }
   async function vote(v: 'yes' | 'no') {
-    try { setView(await circleApi('/circle/vote', { vote: v })) } catch (e) { setNotice(e instanceof Error ? e.message : 'Vote failed.') }
+    try { setView(await circleApi('/circle/vote', { vote: v })) } catch (e) { setNotice(errorMessage(e, 'Vote failed.')) }
   }
   async function report(m: CircleMember) {
     try {
       await circleApi('/circle/report', { member_id: m.id, category: 'other' })
       setNotice(`${m.pseudonym} is now on hold and cannot chat until admin review. Thank you for reporting.`)
       void refresh()
-    } catch (e) { setNotice(e instanceof Error ? e.message : 'Report failed.') }
+    } catch (e) { setNotice(errorMessage(e, 'Report failed.')) }
   }
 
   const topbar = (

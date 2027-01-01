@@ -47,17 +47,17 @@ interface RoomAlert {
 export default function Admin() {
   const [key, setKey] = useState('')
   const [email, setEmail] = useState('')
-  const [loginKind, setLoginKind] = useState<'super' | 'moderator' | 'invite'>(() => ['/admin/login','/moderator/login'].includes(window.location.pathname.replace(/\/+$/,'')) ? 'moderator' : 'super')
-  const [otpCode, setOtpCode] = useState('')
+  const [loginKind, setLoginKind] = useState<'super' | 'moderator' | 'invite'>(() =>
+    window.location.pathname.replace(/\/+$/,'') === '/staff-invite' ? 'invite'
+    : ['/super-admin/login','/admin/login','/moderator/login'].includes(window.location.pathname.replace(/\/+$/,'')) ? 'moderator' : 'super')
+  const [inviteInfo, setInviteInfo] = useState<{email:string;role:string;invite_expires:string|null}|null>(null)
+  const [staffReset, setStaffReset] = useState(false)
   const [otpToken, setOtpToken] = useState('')
   const [otpSent, setOtpSent] = useState(false)
   const [passwordSet, setPasswordSet] = useState<boolean | null>(null)
   const [authMode, setAuthMode] = useState<'login' | 'setup' | 'reset'>('login')
   const [newPassword, setNewPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
-  const [changeCode, setChangeCode] = useState('')
-  const [changePw, setChangePw] = useState('')
-  const [changePw2, setChangePw2] = useState('')
   // Owner email is never shipped in the frontend; the server alone
   // knows and validates it. The toggle only picks which form shows.
   const isSuperLogin = loginKind === 'super'
@@ -86,38 +86,46 @@ export default function Admin() {
   const [section, setSection] = useState<'dashboard'|'reports'|'ai'|'groups'|'settings'|'staff'|'members'|'control'|'audit'>('dashboard')
   const [circleReports, setCircleReports] = useState<Array<{id:string;category:string;at:number;resolved:boolean;reported_id:string;reported_pseudonym:string;on_hold:boolean}>>([])
   const [circleHeld, setCircleHeld] = useState<Array<{id:string;pseudonym:string;country:string;held_until:number}>>([])
-  const [circleGroups, setCircleGroups] = useState<Array<{id:string;members:number;created_at:number}>>([])
+  const [circleGroups, setCircleGroups] = useState<Array<{id:string;members:number;created_at:number;member_names?:string[];replacement_pending?:boolean}>>([])
   const [circleQueue, setCircleQueue] = useState(0)
-  const [overview, setOverview] = useState<{active_5m:number|null;scouts_online:number|null;rovers_online:number|null;friends_today:number|null;generated_at:string}|null>(null)
+  const [overview, setOverview] = useState<Record<string,unknown>|null>(null)
   const [updatedAt, setUpdatedAt] = useState<Date|null>(null)
-  const [staff, setStaff] = useState<Array<{id:string;email:string;role:string;status:string;created_at:string}>>([])
+  const [staff, setStaff] = useState<Array<{id:string;email:string;role:string;status:string;created_at:string;invite_expires?:string|null}>>([])
   const [inviteEmail, setInviteEmail] = useState(''); const [inviteRole, setInviteRole] = useState('moderator')
-  const [issuedInvite, setIssuedInvite] = useState<{email:string;code:string;role:string}|null>(null)
+  const [issuedInvite, setIssuedInvite] = useState<{email:string;code:string;role:string;link?:string;emailSent?:boolean;note?:string}|null>(null)
   const [inviteCode, setInviteCode] = useState('')
   const [members, setMembers] = useState<Array<Record<string,unknown>>>([])
   const [memberQ, setMemberQ] = useState('')
   const [chatControls, setChatControls] = useState<{live_chat:boolean;new_conversation:boolean;ai_bot:boolean;maintenance:boolean;message:string}|null>(null)
-  const [events, setEvents] = useState<Array<{id:string;name:string;tag:string;status:string}>>([])
-  const [eventName, setEventName] = useState(''); const [eventTagNew, setEventTagNew] = useState('')
-  const [auditLog, setAuditLog] = useState<Array<{at:string;actor:string;role:string;action:string;target:string;result:string}>>([])
+  const [events, setEvents] = useState<Array<{id:string;name:string;tag:string;status:string;starts_at?:string|null}>>([])
+  const [eventName, setEventName] = useState(''); const [eventTagNew, setEventTagNew] = useState(''); const [eventStartsAt, setEventStartsAt] = useState('')
+  const [auditLog, setAuditLog] = useState<Array<{at:string;actor:string;role:string;action:string;target:string;result:string;device?:string;ip_hash?:string}>>([])
+  const [auditFilter, setAuditFilter] = useState<'all'|'login'>('all')
+  const [sessionExpiresAt, setSessionExpiresAt] = useState<string|null>(null)
   const loadingRef = useRef(false)
   const otpTokenRef = useRef('')
   const keyRef = useRef('')
+  const sessionRef = useRef('')
+  const sessionExpRef = useRef(0)
+  const lastActivityRef = useRef(Date.now())
 
   async function call(path: string, body?: unknown,
     opts?: { key?: string; otpToken?: string }): Promise<Record<string, unknown>> {
-    if (!API_URL) throw new Error('VITE_API_URL (Worker) is not configured yet.')
+    if (!API_URL) throw new Error('Admin is unavailable right now. Please try again soon.')
     const otp = opts?.otpToken ?? otpTokenRef.current ?? otpToken
+    const session = sessionRef.current
     const r = await fetch(`${API_URL}${path}`, {
       method: body ? 'POST' : 'GET',
       headers: { 'content-type': 'application/json',
-        'x-admin-key': opts?.key ?? keyRef.current ?? key,
-        ...(email.trim() ? { 'x-admin-email': email.trim().toLowerCase() } : {}),
-        ...(otp ? { 'x-admin-otp-token': otp } : {}) },
+        ...(session
+          ? { 'x-admin-session': session }
+          : { 'x-admin-key': opts?.key ?? keyRef.current ?? key,
+              ...(email.trim() ? { 'x-admin-email': email.trim().toLowerCase() } : {}),
+              ...(otp ? { 'x-admin-otp-token': otp } : {}) }) },
       body: body ? JSON.stringify(body) : undefined,
     })
     const data = (await r.json().catch(() => ({}))) as { error?: string }
-    if (!r.ok) throw new Error(data.error ?? `Admin request failed (HTTP ${r.status}).`)
+    if (!r.ok) throw new Error(data.error ?? 'That action could not be completed. Please try again.')
     return data as Record<string, unknown>
   }
 
@@ -159,9 +167,39 @@ export default function Admin() {
       otpTokenRef.current = token
       setOtpToken(token)
       setOtpSent(true)
-      setNote('Email link verified ✅ Type your Super Admin email again, then choose your password below (or enter your password to sign in). Do not press Send again.')
+      const savedEmail = sessionStorage.getItem('sc-admin-email'); if (savedEmail) setEmail(savedEmail)
+      setNote('✅ Email verified! Now do the last step below.')
       window.history.replaceState(null, '', window.location.pathname)
     }
+  }, [])
+
+  // Staff invite link: /staff-invite#email=…&code=… (copyable
+  // fallback) or Supabase email link landing with access_token.
+  // Token stays in the hash (never sent to a server log), is
+  // scrubbed from the URL, and the server shows role + expiry.
+  useEffect(() => {
+    if (window.location.pathname.replace(/\/+$/, '') !== '/staff-invite') return
+    const hash = new URLSearchParams(window.location.hash.replace(/^#/, ''))
+    const inviteEmail = hash.get('email'); const inviteCodeParam = hash.get('code')
+    if (inviteEmail) setEmail(inviteEmail)
+    if (inviteCodeParam) setInviteCode(inviteCodeParam)
+    if (inviteEmail || inviteCodeParam)
+      window.history.replaceState(null, '', window.location.pathname)
+    setLoginKind('invite')
+    const token = otpTokenRef.current
+    if ((inviteEmail && inviteCodeParam) || token) {
+      void call('/api/admin/staff/invite-info',
+        { email: inviteEmail ?? undefined, invite_code: inviteCodeParam ?? undefined },
+        { key: '', otpToken: token })
+        .then((d) => {
+          setInviteInfo({ email: String(d.email), role: String(d.role),
+            invite_expires: (d.invite_expires as string | null) ?? null })
+          setEmail(String(d.email))
+          setNote(`✅ Invite verified — you are joining as ${String(d.role).replace('_', ' ')}. Set your password below.`)
+        })
+        .catch((e) => setError(errorMessage(e, 'This invite link is invalid, expired, or already used.')))
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   // First-time setup vs normal sign-in, decided by the server.
@@ -183,27 +221,16 @@ export default function Admin() {
         { email: email.trim().toLowerCase(), purpose },
         purpose === 'login' ? undefined : { key: '' })
       setOtpSent(true)
-      setNote('Email sent — check inbox/spam/promotions. Click the sign-in link in it (it returns here verified), or enter the code if the email shows one.')
+      sessionStorage.setItem('sc-admin-email', email.trim().toLowerCase())
+      setNote('📧 Step 2: Open Gmail (inbox/spam) and click the sign-in link. It will bring you back here verified.')
     } catch (e) { setError(errorMessage(e, 'Could not send the email code.')) }
     finally { setBusy(false) }
   }
-  async function verifySuperOtp(purpose: 'login' | 'setup' | 'reset', code: string) {
-    const d = await call('/api/admin/super-otp/verify',
-      { email: email.trim().toLowerCase(), code: code.trim(), purpose },
-      purpose === 'login' ? undefined : { key: '' })
-    otpTokenRef.current = String(d.otp_token)
-    setOtpToken(String(d.otp_token))
-    return String(d.otp_token)
-  }
   async function verifyOtpAndLoad() {
-    setError(null); setNote(null); setBusy(true)
-    try {
-      if (!otpCode.trim() && otpTokenRef.current) {
-        // verified via email link already
-      } else await verifySuperOtp('login', otpCode)
-      setNote('Email verified. Loading Super Admin…')
-      await load()
-    } catch (e) { setError(errorMessage(e, 'That code is wrong or expired.')); setBusy(false) }
+    setError(null); setNote(null)
+    if (!otpTokenRef.current) { setError('First click the verification link in your Gmail.'); return }
+    setBusy(true); setNote('✅ Email verified. Signing in…')
+    await load()
   }
   // Setup / reset: fresh email code proves the owner, then the
   // owner-chosen password is sent once over HTTPS and stored
@@ -220,56 +247,88 @@ export default function Admin() {
     }
     setBusy(true)
     try {
-      const token = (!otpCode.trim() && otpTokenRef.current)
-        ? otpTokenRef.current
-        : await verifySuperOtp(authMode === 'reset' ? 'reset' : 'setup', otpCode)
+      if (!otpTokenRef.current) { setError('First click the verification link in your Gmail, then set the password.'); setBusy(false); return }
+      const token = otpTokenRef.current
       await call('/api/admin/super-password/set',
         { email: email.trim().toLowerCase(), password: newPassword },
         { key: '', otpToken: token })
       keyRef.current = newPassword
       setKey(newPassword)
-      setNewPassword(''); setConfirmPassword(''); setOtpCode('')
+      setNewPassword(''); setConfirmPassword('')
       setPasswordSet(true); setAuthMode('login')
       setNote('Your Super Admin password is set. Loading…')
       await load()
     } catch (e) {
-      setError(errorMessage(e, 'Could not set the password. Request a fresh code and retry.'))
+      setError(errorMessage(e, 'Could not set the password. Send a fresh verification link and try again.'))
       setBusy(false)
     }
   }
-  async function changePassword() {
-    setError(null); setNote(null)
-    if (changePw.length < 12) {
-      setError('New password must be at least 12 characters.')
+  async function ensureSession() {
+    if (sessionRef.current) {
+      // Refresh shortly before the 30-minute expiry (8h absolute cap
+      // is enforced server-side); failure means sign in again.
+      if (sessionExpRef.current - Date.now() < 5 * 60 * 1000) {
+        const d = await call('/api/admin/session/refresh', {})
+        sessionRef.current = String(d.session_token)
+        sessionExpRef.current = Date.parse(String(d.session_expires_at))
+        setSessionExpiresAt(String(d.session_expires_at))
+      }
       return
     }
-    if (changePw !== changePw2) {
-      setError('The two new passwords do not match.')
-      return
-    }
-    setBusy(true)
+    const d = await call('/api/admin/session/login', {})
+    sessionRef.current = String(d.session_token)
+    sessionExpRef.current = Date.parse(String(d.session_expires_at))
+    setSessionExpiresAt(String(d.session_expires_at))
+    setRole(String(d.role ?? 'moderator'))
+    // Password + email token are no longer needed in memory.
+    keyRef.current = ''; setKey(''); otpTokenRef.current = ''; setOtpToken('')
+    lastActivityRef.current = Date.now()
+  }
+  function signOut(reason?: string) {
+    if (sessionRef.current) void call('/api/admin/session/logout', {}).catch(() => {})
+    sessionRef.current = ''; sessionExpRef.current = 0; setSessionExpiresAt(null)
+    keyRef.current = ''; setKey(''); otpTokenRef.current = ''; setOtpToken(''); setOtpSent(false)
+    setLoaded(false); setRole(null); setSection('dashboard')
+    if (reason) setNote(reason)
+  }
+  async function sendStaffOtp(reset = false) {
+    setError(null); setNote(null); setBusy(true)
     try {
-      const token = await verifySuperOtp('login', changeCode)
-      await call('/api/admin/super-password/set',
-        { email: email.trim().toLowerCase(), password: changePw },
-        { key: '', otpToken: token })
-      keyRef.current = changePw
-      setKey(changePw)
-      setChangePw(''); setChangePw2(''); setChangeCode('')
-      setNote('Super Admin password changed. Use the new password next sign-in.')
-    } catch (e) { setError(errorMessage(e, 'Could not change the password.')) }
+      await call(reset ? '/api/admin/staff-password/reset-send' : '/api/admin/staff-otp/send',
+        { email: email.trim().toLowerCase() }, reset ? { key: '' } : undefined)
+      setOtpSent(true)
+      sessionStorage.setItem('sc-admin-email', email.trim().toLowerCase())
+      setNote('📧 Gmail খুলে verification link-এ click করো — এই page-এই ফিরে আসবে।')
+    } catch (e) { setError(errorMessage(e, 'Could not send the verification link.')) }
     finally { setBusy(false) }
   }
+  async function resetStaffPassword() {
+    setError(null); setNote(null)
+    if (newPassword.length < 12) { setError('Password must be at least 12 characters.'); return }
+    if (newPassword !== confirmPassword) { setError('The two passwords do not match.'); return }
+    setBusy(true)
+    try {
+      await call('/api/admin/staff-password/reset-set',
+        { email: email.trim().toLowerCase(), password: newPassword },
+        { key: '', otpToken: otpTokenRef.current })
+      setNewPassword(''); setConfirmPassword(''); setStaffReset(false)
+      otpTokenRef.current = ''; setOtpToken(''); setOtpSent(false)
+      setNote('Password reset done. Now sign in: email + new password + verification link.')
+    } catch (e) { setError(errorMessage(e, 'Could not reset the password. Send a fresh link.')) }
+    finally { setBusy(false) }
+  }
+
   async function load(filter: 'all' | Pool = poolFilter) {
     setError(null); setNote(null); setBusy(true)
     let circleOk = false
     let myRole: string|null = role
     try {
+      await ensureSession()
       const me = await call('/api/admin/me')
       myRole = String(me.role ?? 'moderator')
       setRole(myRole)
     } catch (e) {
-      setError(errorMessage(e, 'Sign-in failed. Super Admin: password + email code. Moderator: email + access code.'))
+      setError(errorMessage(e, 'Sign-in failed. Email + password + email verification link — check all three.'))
       setBusy(false); return
     }
     try { await loadCircle(); circleOk = true } catch { /* circle admin may be unconfigured */ }
@@ -325,7 +384,7 @@ export default function Admin() {
       setLoaded(true)
     } catch (e) {
       if (circleOk) { setLoaded(true); setNote('Circle admin connected. Strangers report backend still needs its Worker secrets.') }
-      else setError(errorMessage(e, 'Could not load reports. Check your sign-in and Worker.'))
+      else setError(errorMessage(e, 'Could not load reports. Please sign in again and retry.'))
     } finally {
       setBusy(false)
     }
@@ -428,6 +487,21 @@ export default function Admin() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loaded, busy, poolFilter, key, email])
 
+  // 30-minute idle sign-out (session also expires server-side).
+  useEffect(() => {
+    if (!loaded) return
+    const touch = () => { lastActivityRef.current = Date.now() }
+    window.addEventListener('pointerdown', touch)
+    window.addEventListener('keydown', touch)
+    const id = setInterval(() => {
+      if (Date.now() - lastActivityRef.current > 30 * 60 * 1000)
+        signOut('Signed out after 30 minutes idle. Sign in again to continue.')
+    }, 30000)
+    return () => { window.removeEventListener('pointerdown', touch)
+      window.removeEventListener('keydown', touch); clearInterval(id) }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loaded])
+
   const shown = poolFilter === 'all' ? reports : reports.filter((r) => !r.pool || r.pool === poolFilter)
   const nav: Array<[typeof section, string, string]> = [
     ['dashboard', '▦', 'Dashboard'], ['reports', '⚑', 'Reports'],
@@ -455,6 +529,8 @@ export default function Admin() {
           ))}
         </nav>
         <p className="admin-side-note">{loaded ? `● ${role ?? ''}${email ? ` · ${email}` : ''}` : '○ Not signed in'}</p>
+        {loaded && <button type="button" className="ghost small" onClick={() => signOut('Signed out.')}>Sign out</button>}
+        {loaded && sessionExpiresAt && <p className="admin-side-note">Session until {new Date(sessionExpiresAt).toLocaleTimeString()} · idle sign-out 30 min</p>}
       </aside>
 
       <main className="admin-main">
@@ -476,51 +552,71 @@ export default function Admin() {
             ? `● Live · updated ${updatedAt.toLocaleTimeString()} · auto-refresh 15s`
             : 'Credentials are kept in memory only, never stored.'}</span>
         </header>
-        {!API_URL && <p className="notice error" role="alert">Backend Worker is not configured in this build, so admin actions are unavailable.</p>}
-        {error && <p className="notice error" role="alert">{error}</p>}
-        {note && <p className="notice success" role="status">{note}</p>}
+        {loaded && error && <p className="notice error" role="alert">{error}</p>}
+        {loaded && note && <p className="notice success" role="status">{note}</p>}
 
         {!loaded ? (
           <section className="card admin-login" aria-label="Admin sign in">
             <img className="brand-logo" src="/logo.png" alt="" width="64" height="64" />
-            <h2>{isSuperLogin && authMode === 'setup' ? 'Set your Super Admin password'
-              : isSuperLogin && authMode === 'reset' ? 'Reset Super Admin password'
-              : 'Welcome back'}</h2>
-            <p className="muted">{isSuperLogin && authMode !== 'login'
-              ? 'Step 1: enter your Super Admin email and send a code to it. Step 2: enter the code and choose your own password (12+ characters). Only you will know it — the server stores only a salted hash. After this, sign-in is password + email code (2-step); the old admin key stops working.'
-              : 'Super Admin: your email + password + email code (2-step, full control). Moderator: your email + the access code the Super Admin gave you (limited access).'}</p>
+            {isSuperLogin ? (<>
+              <h2>{authMode === 'setup' ? 'Set your Super Admin password'
+                : authMode === 'reset' ? 'Reset Super Admin password' : 'Super Admin sign in'}</h2>
+              <ol className="muted" style={{ textAlign: 'left', lineHeight: 1.8 }}>
+                <li>{otpToken ? '✅' : '1.'} Email দিয়ে <strong>Send verification link</strong> চাপো</li>
+                <li>{otpToken ? '✅' : '2.'} Gmail খুলে link-এ click করো</li>
+                <li>{otpToken ? '👉' : '3.'} {authMode === 'login' ? 'Password দিয়ে Sign in করো' : 'নিজের password set করো'}</li>
+              </ol>
+            </>) : (<>
+              <h2>{loginKind === 'invite' ? 'Set your staff password' : staffReset ? 'Reset staff password' : 'Welcome back'}</h2>
+              <ol className="muted" style={{ textAlign: 'left', lineHeight: 1.8 }}>
+                <li>{otpToken ? '✅' : '1.'} Email{staffReset ? '' : ' + password'} দিয়ে <strong>Send verification link</strong> চাপো</li>
+                <li>{otpToken ? '✅' : '2.'} Gmail খুলে link-এ click করো</li>
+                <li>{otpToken ? '👉' : '3.'} {staffReset ? 'নতুন password set করো' : 'Password দিয়ে Sign in করো'}</li>
+              </ol>
+            </>)}
             <div className="pill-row" role="group" aria-label="Sign in as">
               <button type="button" aria-pressed={isSuperLogin}
                 className={isSuperLogin ? 'pill active' : 'pill'}
-                onClick={() => { setLoginKind('super'); setOtpSent(false) }}>Super Admin</button>
-              <button type="button" aria-pressed={!isSuperLogin}
-                className={!isSuperLogin ? 'pill active' : 'pill'}
-                onClick={() => { setLoginKind('moderator'); setOtpSent(false); setAuthMode('login') }}>Staff</button>
+                onClick={() => { setLoginKind('super') }}>Super Admin</button>
+              <button type="button" aria-pressed={loginKind==='moderator'}
+                className={loginKind==='moderator' ? 'pill active' : 'pill'}
+                onClick={() => { setLoginKind('moderator'); setAuthMode('login') }}>Staff</button>
               <button type="button" aria-pressed={loginKind==='invite'}
                 className={loginKind==='invite' ? 'pill active' : 'pill'}
-                onClick={() => { setLoginKind('invite'); setOtpSent(false) }}>Staff invite</button>
+                onClick={() => { setLoginKind('invite') }}>Staff invite</button>
             </div>
             <form onSubmit={(e) => { e.preventDefault();
               if (loginKind === 'invite') { void (async () => { setBusy(true); setError(null)
-                try { await call('/api/admin/staff/accept', { email: email.trim().toLowerCase(), invite_code: inviteCode.trim(), password: newPassword }, { key: '' })
-                  keyRef.current = newPassword; setKey(newPassword); setLoginKind('moderator')
-                  setNote('Invite accepted — sign in with your email + password.'); await load() }
-                catch (e) { setError(errorMessage(e, 'Invite accept failed.')) } finally { setBusy(false) } })(); return }
-              if (!isSuperLogin) { void load(); return }
-              if (authMode !== 'login') {
-                if (otpSent) void setPasswordAndLoad()
-                else void sendSuperOtp(authMode)
-              } else if (!otpSent) void sendSuperOtp('login')
+                try {
+                  if (newPassword !== confirmPassword) throw new Error('The two passwords do not match.')
+                  await call('/api/admin/staff/accept', { email: email.trim().toLowerCase(), invite_code: inviteCode.trim() || undefined, password: newPassword }, { key: '', otpToken: otpTokenRef.current })
+                  keyRef.current = newPassword; setKey(newPassword); setNewPassword(''); setConfirmPassword('')
+                  setLoginKind('moderator'); setStaffReset(false); setInviteInfo(null)
+                  if (otpTokenRef.current) { setNote('Invite accepted ✅ Signing you in…'); await load() }
+                  else setNote('Invite accepted ✅ Now press Send verification link, click the Gmail link, then sign in.') }
+                catch (err) { setError(errorMessage(err, 'Invite accept failed.')) } finally { setBusy(false) } })(); return }
+              if (!isSuperLogin) {
+                if (staffReset) { if (!otpToken) void sendStaffOtp(true); else void resetStaffPassword(); return }
+                if (!otpToken) { void sendStaffOtp(false); return }
+                void load(); return }
+              if (!otpToken) { void sendSuperOtp(authMode); return }
+              if (authMode !== 'login') void setPasswordAndLoad()
               else void verifyOtpAndLoad() }}>
               <label className="field"><span>Email</span>
-                <input type="email" value={email} autoComplete="username" placeholder={isSuperLogin ? "Super Admin email" : "Moderator email"}
+                <input type="email" value={email} autoComplete="username"
+                  placeholder={isSuperLogin ? 'Super Admin email' : 'Staff email'}
                   onChange={(e) => setEmail(e.target.value)} /></label>
-              {isSuperLogin && authMode !== 'login' ? (<>
-                <label className="field"><span>Email code</span>
-                  <input inputMode="numeric" autoComplete="one-time-code" value={otpCode}
-                    placeholder={otpSent ? 'Enter code from email' : 'Press “Send email code” first'}
-                    onChange={(e) => setOtpCode(e.target.value)} /></label>
-                <label className="field"><span>New Super Admin password (12+ characters)</span>
+              {isSuperLogin && !otpToken && authMode === 'login' && (
+                <label className="field"><span>Super Admin password</span>
+                  <input type="password" value={key} autoComplete="current-password" placeholder="••••••••"
+                    onChange={(e) => { setKey(e.target.value); keyRef.current = e.target.value }} /></label>)}
+              {isSuperLogin && !otpToken && (
+                <p className="muted small">{otpSent
+                  ? '📧 Link পাঠানো হয়েছে। Gmail (inbox/spam) খুলে link-এ click করো — এই page-এই ফিরে আসবে।'
+                  : 'প্রথমে verification link পাঠাও। Password পরে, link click করার পর।'}</p>)}
+              {isSuperLogin && otpToken && authMode !== 'login' && (<>
+                <p className="notice success">✅ Email verified — এখন password set করো</p>
+                <label className="field"><span>New password (12+ characters)</span>
                   <input type="password" value={newPassword} autoComplete="new-password"
                     placeholder="A long phrase only you know"
                     onChange={(e) => setNewPassword(e.target.value)} /></label>
@@ -528,63 +624,104 @@ export default function Admin() {
                   <input type="password" value={confirmPassword} autoComplete="new-password"
                     placeholder="Same password again"
                     onChange={(e) => setConfirmPassword(e.target.value)} /></label>
-              </>) : (<>
-                {loginKind==='invite' && (<>
-                  <label className="field"><span>Invite code</span>
-                    <input value={inviteCode} autoComplete="off" onChange={(e)=>setInviteCode(e.target.value)} /></label>
-                  <label className="field"><span>Choose your password (12+ characters)</span>
-                    <input type="password" value={newPassword} autoComplete="new-password" onChange={(e)=>setNewPassword(e.target.value)} /></label>
-                </>)}
-                {loginKind!=='invite' && <label className="field"><span>{isSuperLogin ? 'Super Admin password' : 'Password / access code'}</span>
-                  <input type="password" value={key}
-                    autoComplete={isSuperLogin ? 'current-password' : 'off'} placeholder="••••••••"
-                    onChange={(e) => { setKey(e.target.value); keyRef.current = e.target.value }} /></label>}
-                {isSuperLogin && (
-                  <label className="field"><span>Email code (2-step)</span>
-                    <input inputMode="numeric" autoComplete="one-time-code" value={otpCode}
-                      placeholder={otpSent ? 'Enter code from email' : 'Press “Send email code” first'}
-                      onChange={(e) => setOtpCode(e.target.value)} /></label>)}
               </>)}
+              {isSuperLogin && otpToken && authMode === 'login' && (<>
+                <p className="notice success">✅ Email verified — এখন password দাও</p>
+                <label className="field"><span>Super Admin password</span>
+                  <input type="password" value={key} autoComplete="current-password" placeholder="••••••••"
+                    onChange={(e) => { setKey(e.target.value); keyRef.current = e.target.value }} /></label>
+              </>)}
+              {!isSuperLogin && loginKind === 'invite' && (<>
+                {inviteInfo && <p className="notice success">Role: <strong>{inviteInfo.role.replace('_', ' ')}</strong>
+                  {inviteInfo.invite_expires ? ` · invite expires ${new Date(inviteInfo.invite_expires).toLocaleDateString()}` : ''} · one-time link</p>}
+                {!inviteInfo && <label className="field"><span>Invite code (from your invite link)</span>
+                  <input value={inviteCode} autoComplete="off" onChange={(e) => setInviteCode(e.target.value)} /></label>}
+                <label className="field"><span>Choose your password (12+ characters)</span>
+                  <input type="password" value={newPassword} autoComplete="new-password"
+                    onChange={(e) => setNewPassword(e.target.value)} /></label>
+                <label className="field"><span>Repeat password</span>
+                  <input type="password" value={confirmPassword} autoComplete="new-password"
+                    onChange={(e) => setConfirmPassword(e.target.value)} /></label>
+              </>)}
+              {!isSuperLogin && loginKind !== 'invite' && !staffReset && (<>
+                {otpToken && <p className="notice success">✅ Email verified — এখন password দাও</p>}
+                <label className="field"><span>Password / access code</span>
+                  <input type="password" value={key} autoComplete="current-password" placeholder="••••••••"
+                    onChange={(e) => { setKey(e.target.value); keyRef.current = e.target.value }} /></label>
+                {!otpToken && <p className="muted small">{otpSent
+                  ? '📧 Link পাঠানো হয়েছে। Gmail খুলে link-এ click করো।'
+                  : 'Password ঠিক থাকলে verification link যাবে (2-step security)।'}</p>}
+              </>)}
+              {!isSuperLogin && loginKind !== 'invite' && staffReset && otpToken && (<>
+                <p className="notice success">✅ Email verified — এখন নতুন password set করো</p>
+                <label className="field"><span>New password (12+ characters)</span>
+                  <input type="password" value={newPassword} autoComplete="new-password"
+                    onChange={(e) => setNewPassword(e.target.value)} /></label>
+                <label className="field"><span>Repeat password</span>
+                  <input type="password" value={confirmPassword} autoComplete="new-password"
+                    onChange={(e) => setConfirmPassword(e.target.value)} /></label>
+              </>)}
+              {!API_URL && <p className="notice error" role="alert">Admin is unavailable right now. Please try again soon.</p>}
+              {error && <p className="notice error" role="alert">{error}</p>}
+              {note && <p className="notice success" role="status">{note}</p>}
               <button type="submit" className="primary big start-btn"
-                disabled={busy || !API_URL
-                  || (isSuperLogin && authMode !== 'login'
-                    ? (otpSent && (!otpCode.trim() || !newPassword || !confirmPassword))
-                    : !key || (isSuperLogin && otpSent && !otpCode.trim()))}>
+                disabled={busy || !API_URL || !email.trim()
+                  || (isSuperLogin && otpToken && authMode !== 'login' && (!newPassword || !confirmPassword))
+                  || (isSuperLogin && authMode === 'login' && !key)
+                  || (!isSuperLogin && loginKind !== 'invite' && !staffReset && !key)
+                  || (!isSuperLogin && staffReset && otpToken && (!newPassword || !confirmPassword))
+                  || (loginKind === 'invite' && ((!inviteCode.trim() && !inviteInfo && !otpToken) || !newPassword || !confirmPassword))}>
                 {busy ? 'Please wait…'
-                  : isSuperLogin && !otpSent ? 'Send email code'
+                  : isSuperLogin && !otpToken ? (otpSent ? 'Resend verification link' : 'Send verification link')
                   : isSuperLogin && authMode !== 'login' ? 'Set password & sign in'
-                  : isSuperLogin ? 'Verify code & sign in' : loginKind==='invite' ? 'Accept invite & sign in' : 'Sign in'}</button>
-              {isSuperLogin && otpSent && (
+                  : !isSuperLogin && loginKind !== 'invite' && !otpToken ? (otpSent ? 'Resend verification link' : 'Send verification link')
+                  : !isSuperLogin && staffReset ? 'Set new password'
+                  : loginKind === 'invite' ? 'Accept invite & set password'
+                  : 'Sign in'}</button>
+              {isSuperLogin && !email.trim() && <p className="muted small">Button চালু হতে আগে email লেখো।</p>}
+              {isSuperLogin && otpToken && authMode !== 'login' && (!newPassword || !confirmPassword) &&
+                <p className="muted small">Button চালু হতে দুই জায়গায় একই password লেখো (12+ characters)।</p>}
+              {isSuperLogin && authMode === 'login' && !key &&
+                <p className="muted small">Button চালু হতে password লেখো।</p>}
+              {isSuperLogin && authMode === 'login' && passwordSet !== false && !otpToken && (
                 <button type="button" className="ghost" disabled={busy}
-                  onClick={() => void sendSuperOtp(authMode)}>Resend code</button>)}
-              {isSuperLogin && authMode === 'login' && passwordSet !== false && (
+                  onClick={() => { setAuthMode('reset'); setOtpSent(false) }}>
+                  Forgot password? Reset it</button>)}
+              {isSuperLogin && authMode === 'login' && passwordSet === false && !otpToken && (
                 <button type="button" className="ghost" disabled={busy}
-                  onClick={() => { setAuthMode('reset'); setOtpSent(false); setOtpCode('') }}>
-                  Forgot password? Reset with email code</button>)}
-              {isSuperLogin && authMode === 'login' && passwordSet === false && (
-                <button type="button" className="ghost" disabled={busy}
-                  onClick={() => { setAuthMode('setup'); setOtpSent(false); setOtpCode('') }}>
+                  onClick={() => { setAuthMode('setup'); setOtpSent(false) }}>
                   First time? Set your password</button>)}
               {isSuperLogin && authMode !== 'login' && passwordSet === true && (
                 <button type="button" className="ghost" disabled={busy}
-                  onClick={() => { setAuthMode('login'); setOtpSent(false); setOtpCode('') }}>
+                  onClick={() => { setAuthMode('login'); setOtpSent(false) }}>
+                  Back to sign in</button>)}
+              {!isSuperLogin && loginKind !== 'invite' && !staffReset && !otpToken && (
+                <button type="button" className="ghost" disabled={busy}
+                  onClick={() => { setStaffReset(true); setOtpSent(false) }}>
+                  Forgot password? Reset it</button>)}
+              {!isSuperLogin && staffReset && (
+                <button type="button" className="ghost" disabled={busy}
+                  onClick={() => { setStaffReset(false); setOtpSent(false); otpTokenRef.current=''; setOtpToken('') }}>
                   Back to sign in</button>)}
             </form>
           </section>
         ) : (<>
           {section === 'dashboard' && (<>
             <div className="stat-grid">
-              <div className="stat-card"><span>Pending reports</span><strong>{shown.length}</strong><small>needs review</small></div>
+              <div className="stat-card"><span>Pending reports</span><strong>{String(overview?.pending_reports ?? shown.length)}</strong><small>needs review</small></div>
               <div className="stat-card"><span>Rooms needing attention</span><strong>{rooms.length}</strong><small>no moderator present</small></div>
-              <div className="stat-card"><span>Moderators</span><strong>{isSuper ? modAccounts.length : '—'}</strong><small>{isSuper ? 'email accounts (Settings)' : 'Super Admin only'}</small></div>
+              <div className="stat-card"><span>Staff</span><strong>{rank>=3 ? staff.length : '—'}</strong><small>{rank>=3 ? 'Super / Admin / Moderator' : 'Super Admin only'}</small></div>
               <div className="stat-card"><span>AI moderation</span><strong>{aiStatus?.ai_binding ? 'On' : '—'}</strong>
                 <small>{aiStatus?.ai_binding ? aiStatus.model : 'binding not confirmed'}</small></div>
               <div className="stat-card"><span>Live support</span><strong>{liveSupportOn ? 'On' : 'Off'}</strong><small>{isSuper ? 'Settings to change' : 'Super Admin only'}</small></div>
               <div className="stat-card"><span>Scout Circle</span><strong>{SCOUT_CIRCLE_ENABLED ? 'On' : 'Off'}</strong><small>exactly 5 · AI controller</small></div>
-              <div className="stat-card"><span>Active now</span><strong>{overview?.active_5m ?? '—'}</strong><small>seen in last 5 minutes</small></div>
-              <div className="stat-card"><span>Strangers online</span><strong>{overview?.rovers_online ?? '—'}</strong><small>1:1 pool</small></div>
-              <div className="stat-card"><span>Circle online</span><strong>{overview?.scouts_online ?? '—'}</strong><small>group pool</small></div>
-              <div className="stat-card"><span>Friends today</span><strong>{overview?.friends_today ?? '—'}</strong><small>accepted today (UTC)</small></div>
+              <div className="stat-card"><span>Active now</span><strong>{String(overview?.active_5m ?? '—')}</strong><small>seen in last 5 minutes</small></div>
+              <div className="stat-card"><span>Strangers online</span><strong>{String(overview?.rovers_online ?? '—')}</strong><small>1:1 pool</small></div>
+              <div className="stat-card"><span>Circle online</span><strong>{String(overview?.scouts_online ?? '—')}</strong><small>group pool</small></div>
+              <div className="stat-card"><span>Friends today</span><strong>{String(overview?.friends_today ?? '—')}</strong><small>accepted today (UTC)</small></div>
+              <div className="stat-card"><span>Friend requests pending</span><strong>{String(overview?.friend_requests_pending ?? '—')}</strong><small>{String(overview?.friend_requests_today ?? '—')} sent today · {String(overview?.friendships_total ?? '—')} friendships total</small></div>
+              <div className="stat-card"><span>Chat controls</span><strong>{chatControls ? (chatControls.maintenance ? 'Maintenance' : chatControls.live_chat ? 'Open' : 'Paused') : '—'}</strong><small>new {chatControls?.new_conversation ? 'on' : 'off'} · AI bot {chatControls?.ai_bot ? 'on' : 'off'}</small></div>
+              <div className="stat-card"><span>Events</span><strong>{events.filter(e=>e.status==='active').length}</strong><small>{events.length} total · Jamboree / Rover Moot</small></div>
               <div className="stat-card"><span>Total members</span><strong>{(overview as unknown as Record<string,unknown>)?.total_members as number ?? '—'}</strong><small>anonymous members</small></div>
               <div className="stat-card"><span>Active matches</span><strong>{(overview as unknown as Record<string,unknown>)?.active_matches as number ?? '—'}</strong><small>1:1 now</small></div>
               <div className="stat-card"><span>Banned / held</span><strong>{String((overview as unknown as Record<string,unknown>)?.banned_members ?? '—')} / {String((overview as unknown as Record<string,unknown>)?.held_members ?? '—')}</strong><small>real DB counts</small></div>
@@ -656,6 +793,18 @@ export default function Admin() {
                   <strong>{aiStatus?.events_table_migrated ? (aiStatus.events?.length ?? 0) : '—'}</strong>
                   <small>{aiStatus?.events_table_migrated ? 'from backend' : 'events table not migrated yet'}</small></div>
               </div>
+              <h3>Recent moderation events</h3>
+              {!aiStatus?.events_table_migrated ? <p className="muted">Events table not migrated yet — no fake events shown.</p>
+                : !aiStatus.events || aiStatus.events.length===0 ? <p className="muted">No moderation events recorded. ✓</p> : (
+                <div className="table-wrap"><table className="admin-table">
+                  <thead><tr><th>Time</th><th>Source</th><th>Category</th><th>Action</th><th>Reason</th></tr></thead>
+                  <tbody>{(aiStatus.events as Array<Record<string,unknown>>).map((e,i)=>(
+                    <tr key={String(e.id??i)}><td>{e.created_at ? new Date(String(e.created_at)).toLocaleString() : '—'}</td>
+                    <td>{String(e.source??'—')}</td><td>{String(e.category??'—')}</td>
+                    <td><strong>{String(e.action??'—')}</strong></td><td>{String(e.reason??'—')}</td></tr>))}
+                  </tbody></table></div>)}
+              <p className="muted small">Diagnosis: binding {aiStatus?.ai_binding ? 'live' : 'not confirmed'} · model {aiStatus?.model ?? '—'} ·
+                AI Bot toggle {chatControls?.ai_bot ? 'ON (AI + rules)' : 'OFF (rules only)'} · quota/error falls back to rules, never fake AI.</p>
             </section>
           )}
 
@@ -664,6 +813,17 @@ export default function Admin() {
               <h2>Scout Circle groups</h2>
               <p className="muted">Exactly five members per group, AI controller, report = hold until review.
                 Live now: {circleGroups.length} group(s), {circleQueue} waiting, {circleHeld.length} on hold.</p>
+              <h3>Live groups ({circleGroups.length})</h3>
+              {circleGroups.length===0 ? <p className="muted">No live Circle groups right now.</p> : (
+                <div className="table-wrap"><table className="admin-table">
+                  <thead><tr><th>Group</th><th>Members</th><th>Created</th><th>Actions</th></tr></thead>
+                  <tbody>{circleGroups.map(g=>(
+                    <tr key={g.id}><td><span className="muted small">{g.id}</span><br/>{(g.member_names??[]).join(', ') || '—'}
+                      {g.replacement_pending ? <><br/><span className="muted small">Replacement vote passed — waiting for member</span></> : null}</td>
+                    <td>{g.members}/5</td><td>{new Date(g.created_at).toLocaleString()}</td>
+                    <td>{rank>=2 && <button type="button" className="ghost small" disabled={busy}
+                      onClick={()=>{ if (window.confirm('Close this Circle group for everyone?')) void circleAct('/circle/admin/close-group',{group_id:g.id},'Circle group closed.') }}>Close group</button>}</td></tr>))}
+                  </tbody></table></div>)}
               <h3>Circle reports ({circleReports.filter((r) => !r.resolved).length} open)</h3>
               {circleReports.length === 0 ? <p className="muted">No Circle reports. ✓</p> : (
                 <div className="table-wrap"><table className="admin-table">
@@ -744,12 +904,13 @@ export default function Admin() {
                 <input value={memberQ} onChange={(e)=>setMemberQ(e.target.value)} placeholder="pseudonym or uuid" /></label>
                 <button type="button" className="primary" disabled={busy} onClick={async()=>{try{const d=await call(`/api/admin/members?q=${encodeURIComponent(memberQ.trim())}`);setMembers((d.members as typeof members)??[])}catch(e){setError(errorMessage(e,'Search failed.'))}}}>Search</button></div>
               {members.length===0?<p className="muted">No members returned.</p>:(
-              <div className="table-wrap"><table className="admin-table"><thead><tr><th>Member</th><th>Pool</th><th>Status</th><th>Actions</th></tr></thead>
+              <div className="table-wrap"><table className="admin-table"><thead><tr><th>Member</th><th>Pool</th><th>Status</th><th>Strikes / seen</th><th>Actions</th></tr></thead>
               <tbody>{members.map((m,i)=>(<tr key={String(m.id??i)}><td><strong>{String(m.pseudonym??'—')}</strong> {String(m.country??'')}<br/><span className="muted small">{String(m.id??'')}</span></td>
-                <td>{String(m.pool??'—')}</td><td>{m.banned_at?'Banned':m.hold_at?'On hold':'Active'}</td>
+                <td>{String(m.pool??'—')}</td><td>{m.banned_at?'Banned':m.hold_at?'On hold':'Active'}{m.is_moderator?' · Moderator':''}</td>
+                <td>{String(m.strikes??0)}/3<br/><span className="muted small">seen {m.last_seen_at?new Date(String(m.last_seen_at)).toLocaleString():'—'}<br/>joined {m.created_at?new Date(String(m.created_at)).toLocaleDateString():'—'}</span></td>
                 <td><div className="row tight">
                   <button type="button" className="ghost small" disabled={busy} onClick={()=>void moderatorAct('/api/admin/members/warn',{member_id:m.id},'Warning recorded.')}>Warn</button>
-                  {rank>=2&&<button type="button" className="ghost small" disabled={busy} onClick={()=>void moderatorAct('/api/admin/members/restriction',{member_id:m.id,banned:!m.banned_at,held:Boolean(m.hold_at)},m.banned_at?'Member restored.':'Member banned.')}>{m.banned_at?'Restore':'Ban'}</button>}
+                  {rank>=2&&<button type="button" className="ghost small" disabled={busy} onClick={()=>{ if (m.banned_at || window.confirm('Ban this member? They cannot chat until restored.')) void moderatorAct('/api/admin/members/restriction',{member_id:m.id,banned:!m.banned_at,held:Boolean(m.hold_at)},m.banned_at?'Member restored.':'Member banned.') }}>{m.banned_at?'Restore':'Ban'}</button>}
                   {rank>=2&&<button type="button" className="ghost small" disabled={busy} onClick={()=>void moderatorAct('/api/admin/members/restriction',{member_id:m.id,banned:Boolean(m.banned_at),held:!m.hold_at},m.hold_at?'Hold released.':'Member held.')}>{m.hold_at?'Release hold':'Hold'}</button>}
                 </div></td></tr>))}</tbody></table></div>)}
             </section>)}
@@ -768,68 +929,73 @@ export default function Admin() {
               </>) : <p className="muted">Chat controls unavailable.</p>}
               <h2>Events</h2>
               {events.length===0?<p className="muted">No events yet.</p>:(
-              <div className="table-wrap"><table className="admin-table"><thead><tr><th>Event</th><th>Tag</th><th>Status</th><th>Actions</th></tr></thead>
+              <div className="table-wrap"><table className="admin-table"><thead><tr><th>Event</th><th>Tag</th><th>Status</th><th>Starts</th><th>Actions</th></tr></thead>
               <tbody>{events.map(ev=>(<tr key={ev.id}><td><strong>{ev.name}</strong></td><td>{ev.tag}</td><td>{ev.status}</td>
+                <td>{ev.starts_at?new Date(ev.starts_at).toLocaleString():'—'}</td>
                 <td>{rank>=2&&<div className="row tight">
                   <button type="button" className="ghost small" disabled={busy} onClick={()=>void moderatorAct('/api/admin/events/status',{id:ev.id,status:'active'},'Event active — banner + filter live.')}>Activate</button>
                   <button type="button" className="ghost small" disabled={busy} onClick={()=>void moderatorAct('/api/admin/events/status',{id:ev.id,status:'ended'},'Event ended.')}>End</button>
+                  <button type="button" className="ghost small" disabled={busy} onClick={()=>{ if(window.confirm('Delete this event?')) void moderatorAct('/api/admin/events/delete',{id:ev.id},'Event deleted.') }}>Delete</button>
                 </div>}</td></tr>))}</tbody></table></div>)}
               {rank>=2&&<><label className="field"><span>Event name</span><input value={eventName} onChange={(e)=>setEventName(e.target.value)} placeholder="e.g. National Jamboree" /></label>
               <label className="field"><span>Event tag</span><input value={eventTagNew} onChange={(e)=>setEventTagNew(e.target.value)} placeholder="JAMBOREE-2027" /></label>
+              <label className="field"><span>Starts at (optional)</span><input type="datetime-local" value={eventStartsAt} onChange={(e)=>setEventStartsAt(e.target.value)} /></label>
               <button type="button" className="primary" disabled={busy||!eventName.trim()||!eventTagNew.trim()}
-                onClick={()=>void moderatorAct('/api/admin/events',{name:eventName.trim(),tag:eventTagNew.trim()},'Event created as draft.')}>Create event</button></>}
+                onClick={()=>void moderatorAct('/api/admin/events',{name:eventName.trim(),tag:eventTagNew.trim(),starts_at:eventStartsAt?new Date(eventStartsAt).toISOString():null},'Event created as draft.')}>Create event</button></>}
             </section>)}
           {section === 'staff' && rank>=3 && (
             <section className="card"><h2>Staff ({staff.length})</h2>
               <p className="muted">System Admin (owner) is exclusive. Invite Super Admin / Admin / Moderator by email;
-                share the invite code privately once — they accept below on the sign-in screen and set their own
-                password. Suspend/remove takes effect immediately. Email invite sending needs custom SMTP (not configured).</p>
+                an invite email link opens the Scout Connect password-set page
+                (copyable link fallback shown once). Suspend/remove takes effect immediately.</p>
               {staff.length===0?<p className="muted">No staff yet.</p>:(
-              <div className="table-wrap"><table className="admin-table"><thead><tr><th>Email</th><th>Role</th><th>Status</th><th>Actions</th></tr></thead>
-              <tbody>{staff.map(m=>(<tr key={m.id}><td><strong>{m.email}</strong></td><td>{m.role}</td><td>{m.status}</td>
+              <div className="table-wrap"><table className="admin-table"><thead><tr><th>Staff ID / Email</th><th>Role</th><th>Status</th><th>Actions</th></tr></thead>
+              <tbody>{staff.map(m=>(<tr key={m.id}><td><strong>{m.email}</strong><br/><span className="muted small">{m.id}</span></td><td>{m.role}</td>
+                <td>{m.status}{m.status==='invited'&&m.invite_expires?<><br/><span className="muted small">expires {new Date(m.invite_expires).toLocaleDateString()}</span></>:null}</td>
                 <td><div className="row tight">
                   <button type="button" className="ghost small" disabled={busy} onClick={()=>void moderatorAct('/api/admin/staff/suspend',{email:m.email,suspended:m.status!=='suspended'},m.status==='suspended'?'Staff restored.':'Staff suspended — access revoked now.')}>{m.status==='suspended'?'Restore':'Suspend'}</button>
-                  <button type="button" className="ghost small" disabled={busy} onClick={()=>void moderatorAct('/api/admin/staff/remove',{email:m.email},'Staff removed — access revoked now.')}>Remove</button>
+                  {m.status==='invited'&&<button type="button" className="ghost small" disabled={busy} onClick={()=>void moderatorAct('/api/admin/staff/revoke-invite',{email:m.email},'Invite revoked.')}>Revoke invite</button>}
+                  <button type="button" className="ghost small" disabled={busy} onClick={()=>{ if(window.confirm(`Remove ${m.email}? Access stops immediately.`)) void moderatorAct('/api/admin/staff/remove',{email:m.email},'Staff removed — access revoked now.') }}>Remove</button>
                 </div></td></tr>))}</tbody></table></div>)}
               <label className="field"><span>Invite email</span><input type="email" value={inviteEmail} onChange={(e)=>setInviteEmail(e.target.value)} placeholder="staff@example.com" /></label>
               <label className="field"><span>Role</span><select value={inviteRole} onChange={(e)=>setInviteRole(e.target.value)}>
                 {isSuper&&<option value="super_admin">Super Admin</option>}<option value="admin">Admin</option><option value="moderator">Moderator</option></select></label>
               <button type="button" className="primary" disabled={busy||!inviteEmail.trim()} onClick={async()=>{
                 try{const d=await call('/api/admin/staff/invite',{email:inviteEmail.trim().toLowerCase(),role:inviteRole,expires_days:7});
-                setIssuedInvite({email:String(d.email),code:String(d.invite_code),role:String(d.role)});setInviteEmail('');await load()}
-                catch(e){setError(errorMessage(e,'Could not invite staff.'))}}}>Send invite (code)</button>
-              {issuedInvite&&<p className="notice success" role="status">Invite for {issuedInvite.email} ({issuedInvite.role}): <strong>{issuedInvite.code}</strong> — share privately, shown once, expires in 7 days.</p>}
+                setIssuedInvite({email:String(d.email),code:String(d.invite_code),role:String(d.role),link:String(d.invite_link??''),emailSent:d.email_sent===true,note:String(d.note??'')});setInviteEmail('');await load()}
+                catch(e){setError(errorMessage(e,'Could not invite staff.'))}}}>Send invite email + link</button>
+              {issuedInvite&&<div className="notice success" role="status">
+                <p>{issuedInvite.emailSent ? '📧 Invite email sent to' : '⚠️ Invite email NOT sent to'} {issuedInvite.email} ({issuedInvite.role}). {issuedInvite.note}</p>
+                {issuedInvite.link&&<p>Copyable invite link (fallback, one-time, expires in 7 days):<br/>
+                  <input readOnly value={issuedInvite.link} aria-label="Copyable invite link" onFocus={(e)=>e.target.select()} style={{width:'100%'}} /></p>}
+              </div>}
             </section>)}
           {section === 'audit' && rank>=3 && (
-            <section className="card"><h2>Audit log ({auditLog.length})</h2>
+            <section className="card"><h2>Audit log &amp; login history ({auditLog.length})</h2>
+              <div className="pill-row" role="group" aria-label="Filter audit log">
+                <button type="button" className={auditFilter==='all'?'pill active':'pill'} aria-pressed={auditFilter==='all'} onClick={()=>setAuditFilter('all')}>All actions</button>
+                <button type="button" className={auditFilter==='login'?'pill active':'pill'} aria-pressed={auditFilter==='login'} onClick={()=>setAuditFilter('login')}>Login history</button>
+              </div>
               {auditLog.length===0?<p className="muted">No admin actions recorded yet.</p>:(
-              <div className="table-wrap"><table className="admin-table"><thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Target</th></tr></thead>
-              <tbody>{auditLog.map((a,i)=>(<tr key={i}><td>{new Date(a.at).toLocaleString()}</td>
-                <td>{a.actor}<br/><span className="muted small">{a.role}</span></td><td><strong>{a.action}</strong></td><td>{a.target}</td></tr>))}</tbody></table></div>)}
+              <div className="table-wrap"><table className="admin-table"><thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Target / result</th><th>Device</th></tr></thead>
+              <tbody>{auditLog.filter(a=>auditFilter==='all'||a.action.startsWith('login')||a.action==='logout').map((a,i)=>(<tr key={i}><td>{new Date(a.at).toLocaleString()}</td>
+                <td>{a.actor}<br/><span className="muted small">{a.role}</span></td><td><strong>{a.action}</strong></td>
+                <td>{a.target}<br/><span className="muted small">{a.result}</span></td>
+                <td>{a.device??'—'}{a.ip_hash?<><br/><span className="muted small">IP #{a.ip_hash}</span></>:null}</td></tr>))}</tbody></table></div>)}
             </section>)}
           {section === 'settings' && rank>=3 && (
             <section className="card">
-              <h2>Super Admin password</h2>
-              <p className="muted">Your own password + email code (2-step). The server stores
-                only a salted hash — nobody can see your password. To change it: send a fresh
-                email code, enter it with the new password. The old admin key no longer signs in.</p>
+              {isSuper && (<>
+              <h2>System Admin password</h2>
+              <p className="muted">Your own Argon2id-hashed password + email verification link (2-step).
+                Nobody can see your password. To change it, send a reset link, click it in Gmail,
+                then set the new password — old sessions stop working immediately.</p>
               <button type="button" className="ghost" disabled={busy}
-                onClick={() => void sendSuperOtp('login')}>Send email code</button>
-              <label className="field"><span>Email code</span>
-                <input inputMode="numeric" autoComplete="one-time-code" value={changeCode}
-                  placeholder="Enter code from email"
-                  onChange={(e) => setChangeCode(e.target.value)} /></label>
-              <label className="field"><span>New password (12+ characters)</span>
-                <input type="password" value={changePw} autoComplete="new-password"
-                  onChange={(e) => setChangePw(e.target.value)} /></label>
-              <label className="field"><span>Repeat new password</span>
-                <input type="password" value={changePw2} autoComplete="new-password"
-                  onChange={(e) => setChangePw2(e.target.value)} /></label>
-              <button type="button" className="primary" disabled={busy || !changeCode.trim() || !changePw || !changePw2}
-                onClick={() => void changePassword()}>Change password</button>
+                onClick={() => void sendSuperOtp('reset')}>Send password reset link</button>
+              </>)}
               <h2>Moderator accounts ({modAccounts.length})</h2>
               <p className="muted">Super Admin only. Add a moderator by email — they sign in at
-                /admin with that email + the access code shown once here. Moderators can review
+                /admin with that email + the access code shown once here + email verification link (2-step). Moderators can review
                 reports/groups and resolve/release holds; they cannot change settings, strike/ban,
                 or add/remove anyone. Removing a moderator kills their code immediately.
                 There is only one Super Admin and no way to create another.</p>
@@ -894,10 +1060,11 @@ export default function Admin() {
                   onChange={(e) => setEventTag(e.target.value)} /></label>
               <button type="button" className="primary" disabled={busy} onClick={() => void saveConfig()}>
                 Save event mode</button>
-              <h2>Honest gaps</h2>
+              <h2>Support &amp; honest status</h2>
               <p className="muted">Support: support.scoutandrover.bd@gmail.com · Team:
-                team.scoutandrover.bd@gmail.com · security/audit feed not connected ·
-                member search not connected. Nothing here is faked.</p>
+                team.scoutandrover.bd@gmail.com · Audit log, login history and member search are connected.
+                Email invite sending still needs custom SMTP (invite codes are shared privately once).
+                Nothing here is faked.</p>
               <button type="button" className="ghost" disabled={busy} onClick={() => void load()}>↻ Refresh data</button>
             </section>
           )}

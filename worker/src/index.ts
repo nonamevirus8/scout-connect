@@ -57,6 +57,7 @@
 // Cron (wrangler.toml): Mondays 00:05 UTC refresh_unit_leaderboard().
 
 import { AI_MODEL, decide, parseGuard, ruleCheck } from './moderation'
+import { argon2id, argon2Verify } from 'hash-wasm/dist/index.esm.js'
 
 interface AiBinding { run(model: string, input: unknown): Promise<unknown> }
 
@@ -137,7 +138,7 @@ function corsHeaders(req: Request, env: Env): Record<string, string> {
   const origin = req.headers.get('origin')
   const allowed = env.ALLOWED_ORIGIN?.trim()
   const headers: Record<string, string> = {
-    'access-control-allow-headers': 'content-type,x-device-token,x-admin-key,x-admin-email,x-admin-otp-token',
+    'access-control-allow-headers': 'content-type,x-device-token,x-admin-key,x-admin-email,x-admin-otp-token,x-admin-session',
     'access-control-allow-methods': 'GET,POST,OPTIONS',
     'access-control-max-age': '86400',
     vary: 'Origin',
@@ -262,7 +263,7 @@ async function adminKeyOk(req: Request, env: Env): Promise<boolean> {
 // report/group review. Removing a moderator deletes the hash, so the
 // code stops working immediately. No moderator can become super admin.
 type AdminRole = 'system_admin' | 'super_admin' | 'admin' | 'moderator'
-interface AdminIdentity { role: AdminRole; email: string | null }
+interface AdminIdentity { role: AdminRole; email: string | null; staff_id?: string; auth_time?: number; session_expires_at?: number }
 interface ModeratorAccount { email: string; salt: string; code_hash: string; created_at: string }
 const MODERATORS_KEY = 'admin_moderator_accounts_v1'
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
@@ -299,7 +300,7 @@ async function saveModerators(env: Env, list: ModeratorAccount[]): Promise<void>
 // so suspend/remove revokes access immediately.
 interface StaffAccount { id:string; email:string; role:Exclude<AdminRole,'system_admin'>;
   status:'active'|'suspended'|'invited'; salt:string; code_hash:string;
-  pw_salt?:string; pw_hash?:string; pw_iterations?:number;
+  pw_salt?:string; pw_hash?:string; pw_iterations?:number; pw_algo?:string;
   invite_hash?:string; invite_expires?:string; created_at:string; updated_at?:string }
 const STAFF_KEY='admin_staff_accounts_v2'
 const AUDIT_KEY='admin_audit_log_v1'
@@ -312,10 +313,18 @@ async function loadStaff(env:Env):Promise<StaffAccount[]>{
       staff.push({id:'staff_'+m.email,email:m.email,role:'moderator',status:'active',salt:m.salt,code_hash:m.code_hash,created_at:m.created_at})
     return staff}catch{return[]}}
 async function saveStaff(env:Env,list:StaffAccount[]){if(!env.CONFIG_KV)throw new Error('Staff storage (CONFIG_KV) is not bound yet.');await env.CONFIG_KV.put(STAFF_KEY,JSON.stringify(list))}
-interface AuditEntry{at:string;actor:string;role:string;action:string;target:string;result:string}
-async function audit(env:Env,id:AdminIdentity,action:string,target:string,result='ok'){
+interface AuditEntry{at:string;actor:string;role:string;action:string;target:string;result:string;device?:string;ip_hash?:string}
+function deviceLabel(req?:Request):string{
+  const ua=req?.headers.get('user-agent')??''
+  const os=/Android/i.test(ua)?'Android':/iPhone|iPad/i.test(ua)?'iOS':/Windows/i.test(ua)?'Windows':/Macintosh|Mac OS/i.test(ua)?'macOS':/Linux/i.test(ua)?'Linux':'Unknown device'
+  const browser=/Edg\//i.test(ua)?'Edge':/Firefox\//i.test(ua)?'Firefox':/Chrome\//i.test(ua)?'Chrome':/Safari\//i.test(ua)?'Safari':'browser'
+  return `${os} · ${browser}`}
+async function audit(env:Env,id:AdminIdentity,action:string,target:string,result='ok',req?:Request){
   try{const raw=await env.CONFIG_KV?.get(AUDIT_KEY);const list:AuditEntry[]=raw?JSON.parse(raw):[]
-    list.unshift({at:new Date().toISOString(),actor:id.email??'owner',role:id.role,action,target,result})
+    const ip=req?.headers.get('cf-connecting-ip')??''
+    const ipHash=ip?(await sha256Hex(`scout-admin-ip:${ip}`)).slice(0,12):undefined
+    list.unshift({at:new Date().toISOString(),actor:id.email??'owner',role:id.role,action,target,result,
+      ...(req?{device:deviceLabel(req),ip_hash:ipHash}:{})})
     await env.CONFIG_KV?.put(AUDIT_KEY,JSON.stringify(list.slice(0,500)))}catch{}}
 async function loadAudit(env:Env):Promise<AuditEntry[]>{try{const r=await env.CONFIG_KV?.get(AUDIT_KEY);return r?JSON.parse(r):[]}catch{return[]}}
 interface ChatControls{live_chat:boolean;new_conversation:boolean;ai_bot:boolean;maintenance:boolean;message:string}
@@ -348,7 +357,9 @@ async function recordModeratorFailure(env: Env, bucket: string): Promise<void> {
 // hash is stored in CONFIG_KV — never the password itself, never in
 // git/frontend/chat. Once set, ADMIN_KEY sign-in is retired.
 const SUPER_PASSWORD_KEY = 'super_admin_password_v1'
-const SUPER_PBKDF2_ITERATIONS = 100000
+const SUPER_PBKDF2_ITERATIONS = 100000 // legacy verify only
+const ARGON2_MEMORY_KIB = 19456
+const ARGON2_ITERATIONS = 2
 interface SuperPassword {
   email: string; salt: string; hash: string; iterations: number
   algo: string; created_at: string; updated_at: string
@@ -374,6 +385,21 @@ async function pbkdf2Hex(password: string, saltHex: string, iterations: number):
     key, 256)
   return bytesToHex(new Uint8Array(bits))
 }
+async function argon2Hash(password: string): Promise<string> {
+  return argon2id({ password, salt: crypto.getRandomValues(new Uint8Array(16)),
+    parallelism: 1, iterations: ARGON2_ITERATIONS, memorySize: ARGON2_MEMORY_KIB,
+    hashLength: 32, outputType: 'encoded' })
+}
+async function passwordHashOk(password: string, encodedOrHash: string,
+  algo: string | undefined, salt: string | undefined, iterations: number | undefined): Promise<boolean> {
+  if (!password || !encodedOrHash) return false
+  if (algo === 'Argon2id' || encodedOrHash.startsWith('$argon2id$')) {
+    try { return await argon2Verify({ password, hash: encodedOrHash }) } catch { return false }
+  }
+  if (!salt) return false
+  return timingSafeEqualHex(
+    await pbkdf2Hex(password, salt, iterations ?? SUPER_PBKDF2_ITERATIONS), encodedOrHash)
+}
 function timingSafeEqualHex(a: string, b: string): boolean {
   let diff = a.length ^ b.length
   for (let i = 0; i < Math.min(a.length, b.length); i++) {
@@ -388,8 +414,7 @@ async function superPasswordOk(
   if (!provided || record.email !== owner) return false
   const bucket = `super_login_fail:${owner}:${req.headers.get('cf-connecting-ip') ?? 'unknown'}`
   if (await moderatorLockedOut(env, bucket)) return false
-  const hash = await pbkdf2Hex(provided, record.salt, record.iterations)
-  if (!timingSafeEqualHex(hash, record.hash)) {
+  if (!(await passwordHashOk(provided, record.hash, record.algo, record.salt, record.iterations))) {
     await recordModeratorFailure(env, bucket)
     return false
   }
@@ -435,7 +460,71 @@ async function otpSendAllowed(env: Env, ip: string): Promise<boolean> {
   } catch { return true }
 }
 
+// Short-lived signed admin session: password/2FA are checked once at
+// login, then this HMAC token (memory-only in the browser) is sent.
+// 30-minute expiry, refreshable up to an 8-hour absolute limit.
+// Staff suspend/remove and owner password change revoke it because
+// account state / password version are re-checked every request.
+const SESSION_TTL_SECONDS = 30 * 60
+const SESSION_ABSOLUTE_SECONDS = 8 * 60 * 60
+const b64url = (bytes: Uint8Array): string =>
+  btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+const b64urlDecode = (text: string): Uint8Array =>
+  Uint8Array.from(atob(text.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0))
+async function sessionSignature(env: Env, payload: string): Promise<string> {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(env.ADMIN_KEY),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payload))
+  return b64url(new Uint8Array(sig))
+}
+async function issueAdminSession(env: Env, identity: AdminIdentity,
+  authTime = Math.floor(Date.now() / 1000)): Promise<{ token: string; expires_at: string }> {
+  const now = Math.floor(Date.now() / 1000)
+  const owner = normEmail(env.SUPER_ADMIN_EMAIL)
+  const record = identity.role === 'system_admin' ? await loadSuperPassword(env) : null
+  const payload = b64url(new TextEncoder().encode(JSON.stringify({
+    sub: identity.email, role: identity.role, staff_id: identity.staff_id ?? null,
+    auth_time: authTime, iat: now, exp: Math.min(now + SESSION_TTL_SECONDS,
+      authTime + SESSION_ABSOLUTE_SECONDS),
+    pwdv: record?.updated_at ?? null, jti: randomCode(12),
+    owner: identity.role === 'system_admin' ? owner : null,
+  })))
+  const exp = Math.min(now + SESSION_TTL_SECONDS, authTime + SESSION_ABSOLUTE_SECONDS)
+  return { token: `${payload}.${await sessionSignature(env, payload)}`,
+    expires_at: new Date(exp * 1000).toISOString() }
+}
+async function sessionIdentity(req: Request, env: Env): Promise<AdminIdentity | null> {
+  const token = req.headers.get('x-admin-session') ?? ''
+  const [payload, signature] = token.split('.')
+  if (!payload || !signature) return null
+  const expected = await sessionSignature(env, payload)
+  let diff = signature.length ^ expected.length
+  for (let i = 0; i < Math.min(signature.length, expected.length); i++)
+    diff |= signature.charCodeAt(i) ^ expected.charCodeAt(i)
+  if (diff !== 0) return null
+  let data: Record<string, unknown>
+  try { data = JSON.parse(new TextDecoder().decode(b64urlDecode(payload))) } catch { return null }
+  const now = Math.floor(Date.now() / 1000)
+  const email = normEmail(data.sub)
+  const role = data.role as AdminRole
+  const authTime = typeof data.auth_time === 'number' ? data.auth_time : 0
+  const exp = typeof data.exp === 'number' ? data.exp : 0
+  if (!email || !['system_admin','super_admin','admin','moderator'].includes(role) ||
+      exp <= now || authTime <= 0 || now - authTime > SESSION_ABSOLUTE_SECONDS) return null
+  if (role === 'system_admin') {
+    const owner = normEmail(env.SUPER_ADMIN_EMAIL)
+    const record = await loadSuperPassword(env)
+    if (!owner || email !== owner || !record || data.pwdv !== record.updated_at) return null
+    return { role, email, auth_time: authTime, session_expires_at: exp }
+  }
+  const account = (await loadStaff(env)).find((m) => m.email === email)
+  if (!account || account.status !== 'active' || account.role !== role ||
+      (data.staff_id && data.staff_id !== account.id)) return null
+  return { role, email, staff_id: account.id, auth_time: authTime, session_expires_at: exp }
+}
+
 async function adminIdentity(req: Request, env: Env): Promise<AdminIdentity | null> {
+  if (req.headers.get('x-admin-session')) return sessionIdentity(req, env)
   const email = normEmail(req.headers.get('x-admin-email'))
   const owner = normEmail(env.SUPER_ADMIN_EMAIL)
   const provided = req.headers.get('x-admin-key') ?? ''
@@ -470,12 +559,19 @@ async function adminIdentity(req: Request, env: Env): Promise<AdminIdentity | nu
   if (!account || account.status !== 'active') { await recordModeratorFailure(env, bucket); return null }
   const hash = await sha256Hex(`${account.salt}:${email}:${code}`)
   let ok = timingSafeEqualHex(hash, account.code_hash)
-  if (!ok && account.pw_hash && account.pw_salt) {
-    ok = timingSafeEqualHex(await pbkdf2Hex(code, account.pw_salt, account.pw_iterations ?? SUPER_PBKDF2_ITERATIONS), account.pw_hash)
+  if (!ok && account.pw_hash) {
+    ok = await passwordHashOk(code, account.pw_hash, account.pw_algo, account.pw_salt, account.pw_iterations)
   }
   if (!ok) { await recordModeratorFailure(env, bucket); return null }
+  // Staff 2FA: password/access code + fresh email verification link
+  // for the same staff email (Supabase Auth session token).
+  if (env.SUPER_ADMIN_2STEP === 'true') {
+    const session = await verifyOtpSession(
+      env, req.headers.get('x-admin-otp-token') ?? '', email)
+    if (!session) { await recordModeratorFailure(env, bucket); return null }
+  }
   try { await env.CONFIG_KV?.delete(bucket) } catch {}
-  return { role: account.role, email }
+  return { role: account.role, email, staff_id: account.id }
 }
 // Server-side RBAC matrix. System=owner all; Super manages
 // Admin/Moderator + operations; Admin operations; Moderator review.
@@ -492,7 +588,8 @@ function roleAllowed(role:AdminRole,path:string,method:string):boolean{
   const mod=['/api/admin/resolve','/api/admin/release-hold','/api/admin/circle/resolve','/api/admin/circle/release-hold','/api/admin/members/warn']
   if(role==='moderator')return mod.includes(path)
   const adm=[...mod,'/api/admin/strike','/api/admin/strike-only','/api/admin/member-restriction',
-    '/api/admin/members/restriction','/api/admin/config','/api/admin/events','/api/admin/events/status']
+    '/api/admin/members/restriction','/api/admin/config','/api/admin/events','/api/admin/events/status',
+    '/api/admin/events/delete','/api/admin/circle/close-group']
   if(role==='admin')return adm.includes(path)
   return [...adm,'/api/admin/chat-controls','/api/admin/live-support','/api/admin/social-links',
     '/api/admin/staff/invite','/api/admin/staff/suspend','/api/admin/staff/remove',
@@ -792,6 +889,59 @@ async function loadSocialLinks(env: Env): Promise<SocialLink[]> {
   } catch { return [] }
 }
 
+async function sendEmailVerificationLink(env: Env, email: string,
+  redirect = 'https://scoutconnect.pages.dev/admin'): Promise<boolean> {
+  if (!env.SUPABASE_ANON_KEY) return false
+  const r = await fetch(`${env.SUPABASE_URL}/auth/v1/otp`, {
+    method: 'POST',
+    headers: { apikey: env.SUPABASE_ANON_KEY, 'content-type': 'application/json' },
+    body: JSON.stringify({ email, create_user: true,
+      options: { email_redirect_to: redirect } }),
+  }).catch(() => null)
+  return Boolean(r?.ok)
+}
+async function staffPasswordOk(req: Request, env: Env, email: string, code: string) {
+  const bucket = `admin_login_fail:${email}:${req.headers.get('cf-connecting-ip') ?? 'unknown'}`
+  if (await moderatorLockedOut(env, bucket)) return null
+  const account = (await loadStaff(env)).find((m) => m.email === email)
+  if (!account || account.status !== 'active' || !code) {
+    await recordModeratorFailure(env, bucket); return null
+  }
+  let ok = timingSafeEqualHex(await sha256Hex(`${account.salt}:${email}:${code}`), account.code_hash)
+  if (!ok && account.pw_hash)
+    ok = await passwordHashOk(code, account.pw_hash, account.pw_algo, account.pw_salt, account.pw_iterations)
+  if (!ok) { await recordModeratorFailure(env, bucket); return null }
+  return account
+}
+
+async function emailFromOtpToken(env: Env, token: string): Promise<string | null> {
+  if (!token || !env.SUPABASE_ANON_KEY) return null
+  const u = await fetch(`${env.SUPABASE_URL}/auth/v1/user`, {
+    headers: { apikey: env.SUPABASE_ANON_KEY, authorization: `Bearer ${token}` },
+  }).catch(() => null)
+  if (!u?.ok) return null
+  const user = await u.json().catch(() => null) as { email?: string } | null
+  return normEmail(user?.email)
+}
+// Invite email via Supabase Auth admin invite (built-in mailer;
+// custom SMTP only raises limits/branding). Falls back to a magic
+// sign-in link landing on the same password-set page. Returns what
+// actually happened — never claims an email that did not send.
+async function sendStaffInviteEmail(env: Env, email: string, role: string):
+  Promise<{ sent: boolean; method: string }> {
+  const redirect = 'https://scoutconnect.pages.dev/staff-invite'
+  const r = await fetch(
+    `${env.SUPABASE_URL}/auth/v1/invite?redirect_to=${encodeURIComponent(redirect)}`, {
+      method: 'POST',
+      headers: { ...serviceHeaders(env), 'content-type': 'application/json' },
+      body: JSON.stringify({ email, data: { scout_connect_role: role } }),
+    }).catch(() => null)
+  if (r?.ok) return { sent: true, method: 'supabase-invite' }
+  if (await sendEmailVerificationLink(env, email, redirect))
+    return { sent: true, method: 'supabase-magic-link' }
+  return { sent: false, method: 'none-email-limit-or-smtp' }
+}
+
 // ----------------------------------------------------------------- admin
 async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> {
   const owner = normEmail(env.SUPER_ADMIN_EMAIL)
@@ -843,16 +993,17 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
         return fail(req, env, 'Password must not contain your email name.', 400)
       }
       if (!env.CONFIG_KV) return fail(req, env, 'Password storage (CONFIG_KV) is not bound yet.', 503)
-      const salt = bytesToHex(crypto.getRandomValues(new Uint8Array(16)))
       const nowIso = new Date().toISOString()
       const next: SuperPassword = {
-        email: owner, salt,
-        hash: await pbkdf2Hex(password, salt, SUPER_PBKDF2_ITERATIONS),
-        iterations: SUPER_PBKDF2_ITERATIONS, algo: 'PBKDF2-HMAC-SHA256',
+        email: owner, salt: '',
+        hash: await argon2Hash(password),
+        iterations: ARGON2_ITERATIONS, algo: 'Argon2id',
         created_at: record?.created_at ?? nowIso, updated_at: nowIso,
       }
       await env.CONFIG_KV.put(SUPER_PASSWORD_KEY, JSON.stringify(next))
       try { await env.CONFIG_KV.delete(`super_login_fail:${owner}:${ip}`) } catch { /* best effort */ }
+      await audit(env, { role: 'system_admin', email: owner },
+        record ? 'owner.password-reset' : 'owner.password-set', owner, 'ok', req)
       // From this moment the legacy ADMIN_KEY no longer signs in.
       return json(req, env, { ok: true, password_set: true,
         note: 'Password set. Sign in with your password + a fresh email code.' })
@@ -909,27 +1060,114 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
     try { await env.CONFIG_KV?.delete(failBucket) } catch { /* best effort */ }
     return json(req, env, { ok: true, otp_token: session.access_token, purpose })
   }
-  if (url.pathname === '/api/admin/staff/accept' && req.method === 'POST') {
+  if ((url.pathname === '/api/admin/staff-otp/send' ||
+       url.pathname === '/api/admin/staff-password/reset-send' ||
+       url.pathname === '/api/admin/staff-password/reset-set') && req.method === 'POST') {
     const body = await readJson(req); const email = normEmail(body.email)
-    const invite = str(body.invite_code) ?? ''; const password = typeof body.password==='string'?body.password:''
-    if (!email || !invite) return fail(req, env, 'Email and invite code are required.', 400)
-    if (password.length < 12 || password.length > 128) return fail(req, env, 'Password must be 12-128 characters.', 400)
+    const ip = req.headers.get('cf-connecting-ip') ?? 'unknown'
+    if (!email) return fail(req, env, 'A valid staff email is required.', 400)
+    if (url.pathname.endsWith('/reset-set')) {
+      const session = await verifyOtpSession(env, req.headers.get('x-admin-otp-token') ?? '', email)
+      const fresh = session?.iat != null && Math.floor(Date.now() / 1000) - session.iat <= 900
+      if (!session || !fresh) return fail(req, env, 'Click a fresh verification link in your email first.', 401)
+      const password = typeof body.password === 'string' ? body.password : ''
+      if (password.length < 12 || password.length > 128)
+        return fail(req, env, 'Password must be 12-128 characters.', 400)
+      const list = await loadStaff(env); const acct = list.find((m) => m.email === email)
+      if (!acct || acct.status !== 'active') return fail(req, env, 'Staff account not found or suspended.', 403)
+      acct.pw_salt = ''; acct.pw_iterations = ARGON2_ITERATIONS; acct.pw_algo = 'Argon2id'
+      acct.pw_hash = await argon2Hash(password); acct.updated_at = new Date().toISOString()
+      await saveStaff(env, list)
+      await audit(env, { role: acct.role, email }, 'staff.password-reset', email, 'ok', req)
+      return json(req, env, { ok: true, note: 'Password reset. Sign in with email + password + verification link.' })
+    }
+    if (url.pathname.endsWith('/staff-otp/send')) {
+      const account = await staffPasswordOk(req, env, email, req.headers.get('x-admin-key') ?? '')
+      if (!account) {
+        await audit(env, { role: 'moderator', email }, 'login.failed', email, 'staff password mismatch', req)
+        return fail(req, env, 'Sign-in details do not match.', 401)
+      }
+    } else {
+      const account = (await loadStaff(env)).find((m) => m.email === email)
+      if (!account || account.status !== 'active')
+        return json(req, env, { ok: true, note: 'If that staff email exists, a verification link was sent.' })
+    }
+    if (!(await otpSendAllowed(env, `${ip}:${email}`)))
+      return fail(req, env, 'A link was sent recently. Wait a minute, check inbox/spam, then retry.', 429)
+    if (!(await sendEmailVerificationLink(env, email)))
+      return fail(req, env, 'Could not send the verification link. Email limit may be reached; wait and retry.', 502)
+    return json(req, env, { ok: true, note: 'Verification link sent. Click it in your email, then sign in.' })
+  }
+  if ((url.pathname === '/api/admin/staff/invite-info' ||
+       url.pathname === '/api/admin/staff/accept') && req.method === 'POST') {
+    const body = await readJson(req)
+    const tokenEmail = await emailFromOtpToken(env, req.headers.get('x-admin-otp-token') ?? '')
+    const email = normEmail(body.email) ?? tokenEmail
+    const invite = str(body.invite_code) ?? ''
+    if (!email || (!invite && !tokenEmail))
+      return fail(req, env, 'Open the invite link from your email.', 400)
+    if (tokenEmail && tokenEmail !== email)
+      return fail(req, env, 'This invite link belongs to a different email.', 403)
+    const bucket = `staff_invite_fail:${email}:${req.headers.get('cf-connecting-ip') ?? 'unknown'}`
+    if (await moderatorLockedOut(env, bucket))
+      return fail(req, env, 'Too many wrong invite attempts. Wait 15 minutes.', 429)
     const list = await loadStaff(env); const acct = list.find(m=>m.email===email)
-    if (!acct || acct.status!=='invited' || !acct.invite_hash) return fail(req, env, 'Invite not found or already used.', 403)
-    if (acct.invite_expires && Date.now() > Date.parse(acct.invite_expires)) return fail(req, env, 'Invite expired. Ask the System Admin for a new one.', 403)
-    if (!timingSafeEqualHex(await sha256Hex(`${acct.salt}:${email}:${invite}`), acct.invite_hash))
-      return fail(req, env, 'Invite code does not match.', 403)
-    acct.pw_salt = bytesToHex(crypto.getRandomValues(new Uint8Array(16)))
-    acct.pw_iterations = SUPER_PBKDF2_ITERATIONS
-    acct.pw_hash = await pbkdf2Hex(password, acct.pw_salt, SUPER_PBKDF2_ITERATIONS)
+    if (!acct || acct.status!=='invited' || !acct.invite_hash) {
+      await recordModeratorFailure(env, bucket)
+      return fail(req, env, 'Invite not found or already used.', 403)
+    }
+    if (acct.invite_expires && Date.now() > Date.parse(acct.invite_expires))
+      return fail(req, env, 'Invite expired. Ask the System Admin for a new one.', 403)
+    const codeOk = invite
+      ? timingSafeEqualHex(await sha256Hex(`${acct.salt}:${email}:${invite}`), acct.invite_hash)
+      : Boolean(tokenEmail)
+    if (!codeOk) {
+      await recordModeratorFailure(env, bucket)
+      return fail(req, env, 'Invite link does not match.', 403)
+    }
+    if (url.pathname.endsWith('/invite-info')) {
+      return json(req, env, { ok:true, email, role:acct.role, staff_id:acct.id,
+        invite_expires:acct.invite_expires ?? null })
+    }
+    const password = typeof body.password==='string'?body.password:''
+    if (password.length < 12 || password.length > 128) return fail(req, env, 'Password must be 12-128 characters.', 400)
+    acct.pw_salt = ''
+    acct.pw_iterations = ARGON2_ITERATIONS
+    acct.pw_algo = 'Argon2id'
+    acct.pw_hash = await argon2Hash(password)
     acct.status='active'; delete acct.invite_hash; delete acct.invite_expires
     acct.updated_at=new Date().toISOString(); await saveStaff(env,list)
-    await audit(env,{role:acct.role,email},'staff.accept',email)
-    return json(req, env, { ok:true, role:acct.role, note:'Account active. Sign in with your email + password.' })
+    try { await env.CONFIG_KV?.delete(bucket) } catch {}
+    await audit(env,{role:acct.role,email},'staff.accept',email,'ok',req)
+    return json(req, env, { ok:true, role:acct.role, email,
+      note:'Account active. Sign in with your email + password + verification link.' })
   }
   const identity = await adminIdentity(req, env)
   if (!identity) {
-    return fail(req, env, 'Admin sign-in required (Super Admin password + email code, or moderator email + access code).', 401)
+    if (url.pathname === '/api/admin/session/login') {
+      const attempted = normEmail(req.headers.get('x-admin-email')) ?? 'unknown'
+      await audit(env, { role: 'moderator', email: attempted }, 'login.failed', attempted,
+        'credentials or email verification mismatch', req)
+    }
+    return fail(req, env, 'Admin sign-in required (email + password + email verification link).', 401)
+  }
+  if (url.pathname === '/api/admin/session/login' && req.method === 'POST') {
+    const session = await issueAdminSession(env, identity)
+    await audit(env, identity, 'login.success', identity.email ?? 'owner', 'ok', req)
+    return json(req, env, { ok: true, role: identity.role, email: identity.email,
+      staff_id: identity.staff_id ?? null, session_token: session.token,
+      session_expires_at: session.expires_at })
+  }
+  if (url.pathname === '/api/admin/session/refresh' && req.method === 'POST') {
+    if (!req.headers.get('x-admin-session') || !identity.auth_time)
+      return fail(req, env, 'Session refresh requires a signed-in session.', 401)
+    const session = await issueAdminSession(env, identity, identity.auth_time)
+    return json(req, env, { ok: true, session_token: session.token,
+      session_expires_at: session.expires_at })
+  }
+  if (url.pathname === '/api/admin/session/logout' && req.method === 'POST') {
+    await audit(env, identity, 'logout', identity.email ?? 'owner', 'ok', req)
+    return json(req, env, { ok: true })
   }
   const path = url.pathname
   const isSuper = identity.role === 'system_admin'
@@ -943,7 +1181,7 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
   if (path === '/api/admin/staff' && req.method === 'GET') {
     const list = await loadStaff(env)
     return json(req, env, { ok:true, staff:list.map(m=>({id:m.id,email:m.email,role:m.role,
-      status:m.status,created_at:m.created_at,invite_expires:m.invite_expires??null})) })
+      status:m.status,created_at:m.created_at,updated_at:m.updated_at??null,invite_expires:m.invite_expires??null})) })
   }
   if (path === '/api/admin/audit' && req.method === 'GET') {
     return json(req, env, { ok:true, audit: await loadAudit(env) })
@@ -956,7 +1194,7 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
   }
   if (path === '/api/admin/members' && req.method === 'GET') {
     const q=(url.searchParams.get('q')??'').trim().slice(0,64)
-    const base='members?select=id,pseudonym,country,pool,is_moderator,banned_at,hold_at,last_seen_at,created_at&order=created_at.desc&limit=50'
+    const base='members?select=id,pseudonym,country,pool,is_moderator,strikes,banned_at,hold_at,last_seen_at,created_at&order=created_at.desc&limit=50'
     let rows:unknown[]=[]
     try{ rows = q && UUID_RE.test(q) ? await restGet(env,`${base}&id=eq.${q}`)
       : q ? await restGet(env,`${base}&pseudonym=ilike.*${encodeURIComponent(q)}*`)
@@ -973,7 +1211,7 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
     // allow-list above already limited moderator circle actions.
     const circleBase = (env.CIRCLE_API_URL ?? 'https://scout-circle-staging.rubo.workers.dev').replace(/\/+$/, '')
     const sub = path.slice('/api/admin/circle/'.length)
-    if (!['reports', 'resolve', 'release-hold'].includes(sub)) {
+    if (!['reports', 'resolve', 'release-hold', 'close-group'].includes(sub)) {
       return fail(req, env, 'Not found', 404)
     }
     const upstreamReq = new Request(`${circleBase}/circle/admin/${sub}`, {
@@ -987,6 +1225,8 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
       ? await env.CIRCLE_WORKER.fetch(upstreamReq)
       : await fetch(upstreamReq)
     const data = await upstream.json().catch(() => ({}))
+    if (req.method === 'POST' && upstream.ok)
+      await audit(env, identity, `circle.${sub}`, 'Scout Circle', 'ok', req)
     return json(req, env, data, upstream.status)
   }
 
@@ -1015,6 +1255,10 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
       scouts_online: num(stats?.scouts_online),
       rovers_online: num(stats?.rovers_online),
       friends_today: num(stats?.friends_today),
+      friend_requests_pending: await restCount(env,'friend_requests?select=id&status=eq.pending'),
+      friend_requests_today: await restCount(env,
+        `friend_requests?select=id&created_at=gte.${new Date().toISOString().slice(0,10)}T00:00:00Z`),
+      friendships_total: await restCount(env,'friend_requests?select=id&status=eq.accepted'),
       total_members: await restCount(env,'members?select=id'),
       banned_members: await restCount(env,'members?select=id&banned_at=not.is.null'),
       held_members: await restCount(env,'members?select=id&hold_at=not.is.null'),
@@ -1096,12 +1340,21 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
       message: str(body.message)?.slice(0,200) ?? cur.message }
     if (!env.CONFIG_KV) return fail(req, env, 'Chat-control storage (CONFIG_KV) is not bound yet.', 503)
     await env.CONFIG_KV.put(CHAT_CONTROLS_KEY, JSON.stringify(next))
-    await audit(env, identity, 'chat-controls', JSON.stringify(next))
+    await audit(env, identity, 'chat-controls', JSON.stringify(next), 'ok', req)
     return json(req, env, { ok:true, chat_controls: next })
   }
-  if (path === '/api/admin/events' || path === '/api/admin/events/status') {
+  if (path === '/api/admin/events' || path === '/api/admin/events/status' || path === '/api/admin/events/delete') {
     if (!env.CONFIG_KV) return fail(req, env, 'Event storage (CONFIG_KV) is not bound yet.', 503)
     const events = await loadEvents(env)
+    if (path.endsWith('/delete')) {
+      const ev = events.find(e=>e.id===str(body.id))
+      if (!ev) return fail(req, env, 'Event not found.', 404)
+      const next = events.filter(e=>e.id!==ev.id)
+      await env.CONFIG_KV.put(EVENTS_KEY, JSON.stringify(next))
+      if (ev.status==='active') { try{ await rpc(env,'admin_set_event_mode',{p_enabled:false,p_event_tag:null}) }catch{} }
+      await audit(env, identity, 'event.delete', ev.tag, 'ok', req)
+      return json(req, env, { ok:true, events:next })
+    }
     if (path.endsWith('/status')) {
       const ev = events.find(e=>e.id===str(body.id))
       if (!ev) return fail(req, env, 'Event not found.', 404)
@@ -1110,7 +1363,7 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
       await env.CONFIG_KV.put(EVENTS_KEY, JSON.stringify(events))
       if (st==='active') { try{ await rpc(env,'admin_set_event_mode',{p_enabled:true,p_event_tag:ev.tag}) }catch{} }
       if (st==='ended') { try{ await rpc(env,'admin_set_event_mode',{p_enabled:false,p_event_tag:null}) }catch{} }
-      await audit(env, identity, 'event.status', `${ev.tag}:${st}`)
+      await audit(env, identity, 'event.status', `${ev.tag}:${st}`, 'ok', req)
       return json(req, env, { ok:true, events })
     }
     const name=str(body.name)?.slice(0,80); const tag=str(body.tag)?.slice(0,64)
@@ -1118,7 +1371,7 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
     const ev:AdminEvent={id:'evt_'+randomCode(8).toLowerCase(),name,tag,status:'draft',
       starts_at:str(body.starts_at),created_at:new Date().toISOString()}
     events.unshift(ev); await env.CONFIG_KV.put(EVENTS_KEY, JSON.stringify(events.slice(0,50)))
-    await audit(env, identity, 'event.create', tag)
+    await audit(env, identity, 'event.create', tag, 'ok', req)
     return json(req, env, { ok:true, event:ev, events })
   }
   if (path === '/api/admin/staff/invite' || path === '/api/admin/staff/suspend' ||
@@ -1143,9 +1396,14 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
         invite_expires:new Date(Date.now()+days*86400000).toISOString(),
         created_at:existing?.created_at??new Date().toISOString(),updated_at:new Date().toISOString()}
       await saveStaff(env,[...list.filter(m=>m.email!==email),acct])
-      await audit(env,identity,'staff.invite',`${email}:${role}`)
-      return json(req, env, { ok:true,email,role,invite_code:inviteCode,expires_at:acct.invite_expires,
-        note:'Share privately once. They accept at /admin (Staff invite) and set their own password. Email invite sending needs custom SMTP — not configured.' })
+      const inviteLink = `https://scoutconnect.pages.dev/staff-invite#email=${encodeURIComponent(email)}&code=${encodeURIComponent(inviteCode)}`
+      const mail = await sendStaffInviteEmail(env, email, role)
+      await audit(env,identity,'staff.invite',`${email}:${role}:${mail.method}`,'ok',req)
+      return json(req, env, { ok:true,email,role,invite_code:inviteCode,invite_link:inviteLink,
+        email_sent:mail.sent,email_method:mail.method,expires_at:acct.invite_expires,
+        note: mail.sent
+          ? 'Invite email sent — the link opens the Scout Connect password-set page. Copyable link is the fallback.'
+          : 'Invite email could NOT be sent (built-in email limit; custom SMTP raises it). Share the copyable invite link privately.' })
     }
     if (!existing) return fail(req, env, 'Staff account not found.', 404)
     if (identity.role!=='system_admin' && ROLE_RANK[existing.role]>=ROLE_RANK[identity.role])
@@ -1153,11 +1411,11 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
     if (path.endsWith('/suspend')) {
       existing.status = body.suspended===false ? 'active' : 'suspended'
       existing.updated_at=new Date().toISOString(); await saveStaff(env,list)
-      await audit(env,identity,'staff.'+existing.status,email)
+      await audit(env,identity,'staff.'+existing.status,email,'ok',req)
       return json(req, env, { ok:true,email,status:existing.status,note:'Checked every request — takes effect immediately.' })
     }
     await saveStaff(env,list.filter(m=>m.email!==email))
-    await audit(env,identity,path.endsWith('/remove')?'staff.remove':'staff.revoke-invite',email)
+    await audit(env,identity,path.endsWith('/remove')?'staff.remove':'staff.revoke-invite',email,'ok',req)
     return json(req, env, { ok:true,email,removed:true })
   }
   if (path === '/api/admin/members/warn') {
@@ -1168,7 +1426,7 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
       headers:{...serviceHeaders(env),'content-type':'application/json',prefer:'return=minimal'},
       body:JSON.stringify({source:'rules',category:'other',member_id:memberId,action:'warn',
         reason:(str(body.note)?.slice(0,300)??'Staff warning')})}); recorded=ins.ok }catch{}
-    await audit(env,identity,'member.warn',memberId)
+    await audit(env,identity,'member.warn',memberId,'ok',req)
     return json(req, env, { ok:true, recorded })
   }
   if (path === '/api/admin/moderator-accounts/add') {
@@ -1186,6 +1444,7 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
       created_at: new Date().toISOString(),
     }
     await saveModerators(env, [...list.filter((m) => m.email !== email), account])
+    await audit(env, identity, 'moderator.add', email, 'ok', req)
     // The code is returned ONCE for the Super Admin to share privately;
     // only its hash is stored. Re-adding rotates the code.
     return json(req, env, { ok: true, email, access_code: accessCode,
@@ -1196,6 +1455,7 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
     if (!email) return fail(req, env, 'A valid moderator email is required.', 400)
     const list = await loadModerators(env)
     await saveModerators(env, list.filter((m) => m.email !== email))
+    await audit(env, identity, 'moderator.remove', email, 'ok', req)
     return json(req, env, { ok: true, email, removed: list.some((m) => m.email === email) })
   }
   if (path === '/api/admin/config') {
@@ -1203,6 +1463,7 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
       p_enabled: body.jamboree_mode === true,
       p_event_tag: str(body.event_tag),
     })
+    await audit(env, identity, 'event-mode', `${body.jamboree_mode === true}:${str(body.event_tag) ?? ''}`, 'ok', req)
     return json(req, env, result)
   }
   if (path === '/api/admin/social-links') {
@@ -1222,6 +1483,7 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
     }
     if (!env.CONFIG_KV) return fail(req, env, 'Social-link storage (CONFIG_KV) is not bound yet.', 503)
     await env.CONFIG_KV.put(SOCIAL_LINKS_KEY, JSON.stringify(links))
+    await audit(env, identity, 'social-links', `${links.length} links`, 'ok', req)
     return json(req, env, { ok: true, social_links: links })
   }
   if (path === '/api/admin/live-support') {
@@ -1232,6 +1494,7 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
       return fail(req, env, 'Live-support storage (CONFIG_KV) is not bound yet.', 503)
     }
     await env.CONFIG_KV.put(LIVE_SUPPORT_KEY, body.enabled ? 'true' : 'false')
+    await audit(env, identity, 'live-support', body.enabled ? 'on' : 'off', 'ok', req)
     return json(req, env, { ok: true, live_support_enabled: body.enabled })
   }
   if (path === '/api/admin/moderators/set') {
@@ -1242,9 +1505,11 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
     if (typeof body.is_moderator !== 'boolean') {
       return fail(req, env, 'is_moderator must be true or false.', 400)
     }
-    return json(req, env, await rpc(env, 'admin_set_moderator', {
+    const result = await rpc(env, 'admin_set_moderator', {
       p_member_id: memberId, p_is_moderator: body.is_moderator,
-    }))
+    })
+    await audit(env, identity, 'member.moderator-flag', `${memberId}:${body.is_moderator}`, 'ok', req)
+    return json(req, env, result)
   }
   if (path === '/api/admin/member-restriction' || path === '/api/admin/members/restriction') {
     const memberId = str(body.member_id)
@@ -1257,7 +1522,7 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
     const result = await rpc(env, 'admin_set_member_restriction', {
       p_member_id: memberId, p_banned: body.banned, p_held: body.held,
     })
-    await audit(env, identity, 'member.restriction', `${memberId} banned=${body.banned} held=${body.held}`)
+    await audit(env, identity, 'member.restriction', `${memberId} banned=${body.banned} held=${body.held}`, 'ok', req)
     return json(req, env, result)
   }
   if (path === '/api/admin/rooms/create') {
@@ -1265,23 +1530,26 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
     if (!moderatorId || !UUID_RE.test(moderatorId)) {
       return fail(req, env, 'A valid moderator_id is required.', 400)
     }
-    return json(req, env, await rpc(env, 'admin_create_scout_room', {
+    const result = await rpc(env, 'admin_create_scout_room', {
       p_moderator_id: moderatorId,
       p_title: str(body.title)?.slice(0, 80) ?? null,
       p_unit_code: str(body.unit_code)?.slice(0, 64) ?? null,
-    }))
+    })
+    await audit(env, identity, 'room.create', moderatorId, 'ok', req)
+    return json(req, env, result)
   }
   if (path === '/api/admin/rooms/close') {
     const roomId = str(body.room_id)
     if (!roomId || !UUID_RE.test(roomId)) {
       return fail(req, env, 'A valid room_id is required.', 400)
     }
-    return json(req, env, await rpc(env, 'admin_close_scout_room', {
-      p_room_id: roomId,
-    }))
+    const result = await rpc(env, 'admin_close_scout_room', { p_room_id: roomId })
+    await audit(env, identity, 'room.close', roomId, 'ok', req)
+    return json(req, env, result)
   }
   if (path === '/api/admin/leaderboard/refresh') {
     const rows = await rpc(env, 'refresh_unit_leaderboard', {})
+    await audit(env, identity, 'leaderboard.refresh', 'unit leaderboard', 'ok', req)
     return json(req, env, { ok: true, rows_refreshed: rows })
   }
   const reportId = str(body.report_id) ?? str(body.id)
@@ -1293,15 +1561,59 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
       p_report_id: reportId,
       p_resolve: path === '/api/admin/strike',
     })
+    await audit(env, identity, 'report.strike', reportId, 'ok', req)
     return json(req, env, result)
   }
   if (path === '/api/admin/resolve') {
-    return json(req, env, await rpc(env, 'admin_resolve_report', { p_report_id: reportId }))
+    const result = await rpc(env, 'admin_resolve_report', { p_report_id: reportId })
+    await audit(env, identity, 'report.resolve', reportId, 'ok', req)
+    return json(req, env, result)
   }
   if (path === '/api/admin/release-hold') {
-    return json(req, env, await rpc(env, 'admin_release_hold', { p_report_id: reportId }))
+    const result = await rpc(env, 'admin_release_hold', { p_report_id: reportId })
+    await audit(env, identity, 'report.release-hold', reportId, 'ok', req)
+    return json(req, env, result)
   }
   return fail(req, env, 'Not found', 404)
+}
+
+// 1:1 matching gate: the app no longer calls find_match directly.
+// Chat controls are checked server-side on every matching attempt,
+// then the Worker forwards the caller's own device token to the
+// Supabase RPC (which still enforces pool/ban/block/country rules).
+async function handleMatchFind(req: Request, env: Env): Promise<Response> {
+  const device = req.headers.get('x-device-token') ?? ''
+  if (!UUID_RE.test(device)) return fail(req, env, 'Missing device token.', 401)
+  const controls = await loadChatControls(env)
+  if (controls.maintenance || !controls.live_chat || !controls.new_conversation) {
+    return fail(req, env, controls.message || 'Chat is briefly paused. Please try again soon.', 503)
+  }
+  if (!env.SUPABASE_ANON_KEY) return fail(req, env, 'Matching is not configured yet.', 503)
+  const body = await readJson(req)
+  const country = str(body.country_filter)?.toUpperCase() ?? null
+  const tag = str(body.event_tag)?.slice(0, 64) ?? null
+  if (country && !/^[A-Z]{2}$/.test(country)) return fail(req, env, 'Invalid country filter.', 400)
+  const args: Record<string, unknown> = { p_country_filter: country }
+  if (tag) args.p_event_tag = tag
+  const r = await fetch(`${env.SUPABASE_URL}/rest/v1/rpc/find_match`, {
+    method: 'POST',
+    headers: { apikey: env.SUPABASE_ANON_KEY,
+      authorization: `Bearer ${env.SUPABASE_ANON_KEY}`,
+      'content-type': 'application/json', 'x-device-token': device },
+    body: JSON.stringify(args),
+  }).catch(() => null)
+  const data = await r?.json().catch(() => null) as
+    { message?: string; code?: string } | unknown
+  if (!r?.ok) {
+    const message = (data as { message?: string })?.message ?? ''
+    if (/banned|restricted|hold/i.test(message))
+      return fail(req, env, 'This member is restricted.', 403)
+    if (/Scouts cannot use 1:1/i.test(message))
+      return fail(req, env, 'Scouts join Campfire Circle groups, not 1:1 matching.', 403)
+    console.error('find_match failed', message)
+    return fail(req, env, 'Matching hiccup — please try again.', 502)
+  }
+  return json(req, env, { ok: true, match: data ?? null })
 }
 
 // ------------------------------------------------------------------ main
@@ -1369,6 +1681,9 @@ export default {
         return ok
           ? json(req, env, { ok: true })
           : fail(req, env, 'Bot check failed. Please try the verification again.', 403)
+      }
+      if (url.pathname === '/api/match/find' && req.method === 'POST') {
+        return await handleMatchFind(req, env)
       }
       if (url.pathname === '/api/moderate' && req.method === 'POST') {
         return await handleModerate(req, env)
