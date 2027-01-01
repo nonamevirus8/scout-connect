@@ -45,6 +45,22 @@ rate-limit/2-step was relaxed for simplicity.
 - Audit log: every admin mutation + login success/failure +
   logout, actor/role/action/target/result/device/IP-hash;
   login-history filter.
+- Staff invite email: invite sends a Supabase email link to the
+  invited address landing on `/staff-invite` (custom password-set
+  page: role + expiry shown, one-time, expired/used rejected);
+  copyable invite-link fallback shown in Admin, and the UI reports
+  honestly whether the email actually sent (built-in email limit
+  can block it until custom SMTP). Invite-only: no self-signup,
+  no staff login without an active invited account + password +
+  verified email link; System Admin is the owner alone, one ever.
+- Friendly errors: raw API/database/stack text is never shown;
+  errors are small inline text near the field/button (no big
+  banner), with an error-boundary fallback page.
+- Unauthorized tests (live, 2027-01-01): no-auth admin/staff/
+  audit/members/chat-controls 401, fake staff login 401, fake
+  invite info/accept 403, fake session 401, wrong-email owner
+  setup 403, match without device 401, Circle admin without key
+  401.
 - Brand PNG backup: `assets/brand/*.png.b64` text + build decode
   step with SHA-256 verification (byte-identical).
 
