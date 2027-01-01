@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import Turnstile, { turnstileConfigured, verifyTurnstileToken } from './Turnstile'
 import { MatchingWait } from './ui'
+import { MessageReactions, isReactionKind, reactionSummary, type ReactionKind } from './Reactions'
 import { getDeviceToken } from '../lib/deviceToken'
 import {
   API_URL, REALTIME_PRIVATE, errorMessage, isBannedError, parseIcebreaker, parseMatch, parsePublicStats, supabase,
@@ -171,7 +172,8 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
   const [menuOpen, setMenuOpen] = useState(false)
   const [savedNote, setSavedNote] = useState<string | null>(null)
   const [online, setOnline] = useState<number | null>(null)
-  const [reactions, setReactions] = useState<Record<string, number>>({ like: 0, heart: 0, smile: 0 })
+  const [msgReactions, setMsgReactions] = useState<Record<string, Record<string, string>>>({})
+  const [pickerFor, setPickerFor] = useState<string | null>(null)
   const chan = useRef<ReturnType<NonNullable<typeof supabase>['channel']> | null>(null)
   const searchTimer = useRef<number | null>(null)
   const credited = useRef(false)
@@ -192,7 +194,7 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
     if (!match || !supabase) return
     credited.current = false
     setMessages([])
-    setReactions({ like: 0, heart: 0, smile: 0 })
+    setMsgReactions({}); setPickerFor(null)
     setEnded(null)
     setPartnerNick(null)
     const ch = supabase.channel(`match:${match.matchId}`, { config: { private: REALTIME_PRIVATE, broadcast: { self: false } } })
@@ -214,11 +216,15 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
         if (typeof nick === 'string' && nick.trim()) setPartnerNick(nick.trim().slice(0, 24))
       })
       .on('broadcast', { event: 'friend' }, () => { void refreshFriend(match.matchId) })
-      .on('broadcast', { event: 'reaction' }, ({ payload }) => {
-        const kind = (payload as { kind?: string }).kind
-        if (kind && kind in reactions) {
-          setReactions((r) => ({ ...r, [kind]: (r[kind] ?? 0) + 1 }))
-        }
+      .on('broadcast', { event: 'msg-reaction' }, ({ payload }) => {
+        const p = payload as { msgId?: string; kind?: string | null }
+        if (typeof p.msgId !== 'string' || !p.msgId) return
+        if (p.kind !== null && !isReactionKind(p.kind)) return
+        setMsgReactions((r) => {
+          const next = { ...(r[p.msgId as string] ?? {}) }
+          if (p.kind) next.partner = p.kind; else delete next.partner
+          return { ...r, [p.msgId as string]: next }
+        })
       })
       .on('broadcast', { event: 'ended' }, ({ payload }) => {
         const reason = (payload as { reason?: string }).reason
@@ -281,7 +287,7 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
 
   // Real online count from backend public_stats while waiting — never faked.
   useEffect(() => {
-    if ((!searching && !match) || !supabase) return
+    if (!supabase) return
     let live = true
     const load = () => void supabase!.rpc('public_stats').then(({ data, error }) => {
       if (live && !error) setOnline(parsePublicStats(data).scoutsOnline)
@@ -289,7 +295,7 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
     load()
     const id = window.setInterval(load, 10000)
     return () => { live = false; window.clearInterval(id) }
-  }, [searching, match?.matchId])
+  }, [match?.matchId])
 
   useEffect(() => {
     if (!searching) return
@@ -402,6 +408,16 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
     void chan.current?.send({ type: 'broadcast', event: 'msg', payload: { id: msg.id, text } })
   }
 
+  function reactTo(msgId: string, kind: ReactionKind | null) {
+    setMsgReactions((r) => {
+      const next = { ...(r[msgId] ?? {}) }
+      if (kind) next.me = kind; else delete next.me
+      return { ...r, [msgId]: next }
+    })
+    setPickerFor(null)
+    void chan.current?.send({ type: 'broadcast', event: 'msg-reaction', payload: { msgId, kind } })
+  }
+
   async function endChat(reason: string, opts: { block?: boolean; next?: boolean } = {}) {
     if (!match) return
     void chan.current?.send({ type: 'broadcast', event: 'ended', payload: { reason } })
@@ -458,44 +474,44 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
     void chan.current?.send({ type: 'broadcast', event: 'nickname', payload: { nick } })
   }
 
-  /* ---- render: verification -> matching (no intermediate page) ---- */
+  /* ---- render: matching interface; verification only at its bottom.
+   * No separate quick-check page: the matching screen shows at once,
+   * the (usually invisible) Turnstile sits under it, and matching
+   * starts automatically the moment verification passes. ---- */
   if (!match) {
     return (
-      <section className="card" aria-labelledby="rover-check-title">
+      <section aria-label="Finding your stranger">
         <div className="chat-topbar">
           <button type="button" className="ghost small" onClick={onBack}>← Back</button>
           {onToggleTheme && (
             <button type="button" className="theme-pill" aria-pressed={theme === 'dark'}
-              onClick={onToggleTheme}>{theme === 'dark' ? 'Light mode' : 'Dark mode'}</button>
+              onClick={onToggleTheme}>{theme === 'dark' ? '☀ Light' : '☾ Dark'}</button>
           )}
         </div>
-        {error && <p className="notice error" role="alert">{error}</p>}
         {blocked && <p className="notice" role="status">That member was blocked on this device and the chat ended.</p>}
-        {searching ? (
-          <div aria-live="polite">
-            <MatchingWait title="Finding your stranger..." online={online}
-              onCancel={() => { void stopSearching(true); onBack() }} />
-            {searchSecs >= 30 && (
-              <p className="notice" role="status">
-                No match yet after 30 seconds — the queue may be quiet right now.
-                Keep waiting, or cancel and come back at a busier time.
-                We will not invent a partner for you.
-              </p>
-            )}
-          </div>
-        ) : (
-          <>
-            <h2 id="rover-check-title">One quick check</h2>
-            <p className="muted">This keeps bots out of random chat.</p>
-            <Turnstile key={widgetKey} onToken={setToken} />
-            {autoBlocked && (
-              <button type="button" className="primary big" disabled={!token || !turnstileConfigured}
-                onClick={() => { setAutoBlocked(false); autoStartedFor.current = null }}>
-                Try again
-              </button>
-            )}
-          </>
-        )}
+        <MatchingWait title="Finding your stranger..." online={online}
+          onCancel={() => { void stopSearching(true); onBack() }}>
+          {searching && searchSecs >= 30 && (
+            <p className="notice" role="status">
+              No match yet after 30 seconds — the queue may be quiet right now.
+              Keep waiting, or cancel and come back at a busier time.
+              We will not invent a partner for you.
+            </p>
+          )}
+          {!searching && (
+            <div className="matching-verify">
+              {error && <p className="notice error" role="alert">{error}</p>}
+              <p className="muted small">Quick verification — keeps bots out. Matching starts automatically.</p>
+              <Turnstile key={widgetKey} onToken={setToken} />
+              {autoBlocked && (
+                <button type="button" className="primary big" disabled={!token || !turnstileConfigured}
+                  onClick={() => { setAutoBlocked(false); autoStartedFor.current = null }}>
+                  Try again
+                </button>
+              )}
+            </div>
+          )}
+        </MatchingWait>
       </section>
     )
   }
@@ -524,7 +540,7 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
           {menuOpen && (
             <div className="chat-menu" role="menu">
               <button type="button" onClick={onBack}>⌂ Back to home</button>
-              {onToggleTheme && <button type="button" onClick={onToggleTheme}>{theme === 'dark' ? 'Light mode' : 'Dark mode'}</button>}
+              {onToggleTheme && <button type="button" onClick={onToggleTheme}>{theme === 'dark' ? '☀ Light' : '☾ Dark'}</button>}
               <button type="button" onClick={saveChatLocal}>⬇ Save chat on this phone</button>
               <button type="button" onClick={() => { setMenuOpen(false); setShowNick(true) }}>⚙ Nickname: {nickname}</button>
               <button type="button" onClick={() => { setMenuOpen(false); if (!friended && elapsed >= FRIEND_AFTER_SECONDS && friendState === 'none') void requestFriend(); else onBack() }}>★ Friends</button>
@@ -580,17 +596,31 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
       )}
 
       <div className="messages" aria-live="polite" aria-label="Chat messages">
-        {messages.map((m) => (
+        {messages.map((m) => {
+          const summary = reactionSummary(msgReactions[m.id], 'me')
+          return (
           <div key={m.id} className={m.mine ? 'msg-row mine' : 'msg-row theirs'}>
-            <div className={m.mine ? 'bubble mine' : 'bubble theirs'}>
+            <div className={m.mine ? 'bubble mine' : 'bubble theirs tappable'}
+              {...(!m.mine && !ended ? {
+                role: 'button', tabIndex: 0, title: 'Tap to react',
+                'aria-label': `${partnerLabel}: ${m.text}. Tap to react.`,
+                onClick: () => setPickerFor((cur) => (cur === m.id ? null : m.id)),
+                onKeyDown: (e: React.KeyboardEvent) => {
+                  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setPickerFor((cur) => (cur === m.id ? null : m.id)) }
+                },
+              } : {})}>
               <span className="sr-only">{m.mine ? nickname : partnerLabel}: </span>
               <span>{m.text}</span>
             </div>
+            <MessageReactions counts={summary.counts} mine={summary.mine}
+              pickerOpen={pickerFor === m.id && !ended}
+              onPick={(kind) => reactTo(m.id, kind)} />
             <time className="msg-time" dateTime={new Date(m.at).toISOString()}>
               {new Date(m.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
             </time>
           </div>
-        ))}
+          )
+        })}
         {typing && <p className="typing-line"><span className="typing-dots" aria-hidden="true"><i /><i /><i /></span>{partnerLabel} is typing</p>}
         <div ref={bottomRef} />
       </div>

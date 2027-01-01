@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import Turnstile, { turnstileConfigured } from './Turnstile'
 import { getDeviceToken } from '../lib/deviceToken'
 import { MatchingWait } from './ui'
+import { MessageReactions, reactionSummary, type ReactionKind } from './Reactions'
 
 /* Scout Circle — owner decision 2026-12-31: exactly five members per
  * group, AI controller. Staging Circle Worker owns
@@ -13,7 +14,7 @@ import { MatchingWait } from './ui'
 export const CIRCLE_API_URL = (import.meta.env.VITE_CIRCLE_API_URL as string | undefined)?.replace(/\/+$/, '')
 
 interface CircleMember { id: string; pseudonym: string; country: string; on_hold: boolean }
-interface CircleMsg { id: string; memberId: string; pseudonym: string; text: string; at: number }
+interface CircleMsg { id: string; memberId: string; pseudonym: string; text: string; at: number; reactions?: Record<string, string> }
 interface CircleView {
   status: 'waiting' | 'group'; queue_count: number; queue_position: number | null; online_count?: number | null
   me: { id: string; pseudonym: string; on_hold: boolean }
@@ -55,6 +56,7 @@ export default function CircleRoom({ pseudonym, country, meetPref = 'worldwide',
   const [menuOpen, setMenuOpen] = useState(false)
   const [over, setOver] = useState(false)
   const [savedNote, setSavedNote] = useState<string | null>(null)
+  const [pickerFor, setPickerFor] = useState<string | null>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
 
   const refresh = useCallback(async () => {
@@ -133,6 +135,22 @@ export default function CircleRoom({ pseudonym, country, meetPref = 'worldwide',
       void refresh()
     }
   }
+  async function reactTo(messageId: string, kind: ReactionKind | null) {
+    setPickerFor(null)
+    // Optimistic: show my reaction instantly; server view confirms.
+    setView((v) => {
+      if (!v?.group) return v
+      const messages = v.group.messages.map((m) => {
+        if (m.id !== messageId) return m
+        const reactions = { ...(m.reactions ?? {}) }
+        if (kind) reactions[v.me.id] = kind; else delete reactions[v.me.id]
+        return { ...m, reactions }
+      })
+      return { ...v, group: { ...v.group, messages } }
+    })
+    try { setView(await circleApi('/circle/react', { message_id: messageId, kind })) }
+    catch (e) { setNotice(e instanceof Error ? e.message : 'Reaction was not sent.'); void refresh() }
+  }
   async function leave() {
     try { await circleApi('/circle/leave', {}) } catch { /* leaving locally regardless */ }
     if (view?.group) { setOver(true); setJoined(false) } else onBack()
@@ -164,7 +182,7 @@ export default function CircleRoom({ pseudonym, country, meetPref = 'worldwide',
       <button type="button" className="ghost small" onClick={() => void leave()}>← Leave</button>
       {onToggleTheme && (
         <button type="button" className="theme-pill" aria-pressed={theme === 'dark'}
-          onClick={onToggleTheme}>{theme === 'dark' ? 'Light mode' : 'Dark mode'}</button>
+          onClick={onToggleTheme}>{theme === 'dark' ? '☀ Light' : '☾ Dark'}</button>
       )}
     </div>
   )
@@ -187,22 +205,26 @@ export default function CircleRoom({ pseudonym, country, meetPref = 'worldwide',
   }
   if (!joined) {
     return (
-      <section className="card" aria-labelledby="circle-check-title">
+      <section aria-label="Finding your group">
         {topbar}
-        {error && <p className="notice error" role="alert">{error}</p>}
-        <h2 id="circle-check-title">One quick check</h2>
-        {checkedToday
-          ? <p className="notice success" role="status">✓ Quick check done for today — finding your group…</p>
-          : <><p className="muted">This keeps bots out. You only do it once a day.</p>
-              <Turnstile key={widgetKey} onToken={setToken} /></>}
-        {joining && <p className="muted" role="status">Finding your group…</p>}
-        {retrying && !joining && !error && (
-          <p className="muted" role="status">Verification is running again — you will join automatically when it passes.</p>
-        )}
-        {autoBlocked && (
-          <button type="button" className="primary big" disabled={joining || !turnstileConfigured}
-            onClick={tryAgain}>Try again</button>
-        )}
+        <MatchingWait title="Finding your group..." online={view?.online_count ?? null}
+          onlineLabel="in Circle now" onCancel={() => void leave()}>
+          <div className="matching-verify">
+            {error && <p className="notice error" role="alert">{error}</p>}
+            {checkedToday
+              ? <p className="notice success" role="status">✓ Quick check done for today — finding your group…</p>
+              : <><p className="muted small">Quick verification — keeps bots out, once a day. Matching starts automatically.</p>
+                  <Turnstile key={widgetKey} onToken={setToken} /></>}
+            {joining && <p className="muted" role="status">Finding your group…</p>}
+            {retrying && !joining && !error && (
+              <p className="muted" role="status">Verification is running again — you will join automatically when it passes.</p>
+            )}
+            {autoBlocked && (
+              <button type="button" className="primary big" disabled={joining || !turnstileConfigured}
+                onClick={tryAgain}>Try again</button>
+            )}
+          </div>
+        </MatchingWait>
       </section>
     )
   }
@@ -284,15 +306,30 @@ export default function CircleRoom({ pseudonym, country, meetPref = 'worldwide',
       </ul>
       <div className="messages" aria-live="polite" aria-label="Group messages">
         {visible.length === 0 && <p className="muted">Say hello to your group! Messages are checked by AI moderation and are not kept after the group ends.</p>}
-        {visible.map((m) => (
-          <div key={m.id} className={m.memberId === view.me.id ? 'msg-row mine' : 'msg-row theirs'}>
-            <div className={m.memberId === view.me.id ? 'bubble mine' : 'bubble theirs'}>
+        {visible.map((m) => {
+          const mineMsg = m.memberId === view.me.id
+          const summary = reactionSummary(m.reactions, view.me.id)
+          return (
+          <div key={m.id} className={mineMsg ? 'msg-row mine' : 'msg-row theirs'}>
+            <div className={mineMsg ? 'bubble mine' : 'bubble theirs tappable'}
+              {...(!mineMsg && !view.me.on_hold ? {
+                role: 'button', tabIndex: 0, title: 'Tap to react',
+                'aria-label': `${m.pseudonym}: ${m.text}. Tap to react.`,
+                onClick: () => setPickerFor((cur) => (cur === m.id ? null : m.id)),
+                onKeyDown: (e: React.KeyboardEvent) => {
+                  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setPickerFor((cur) => (cur === m.id ? null : m.id)) }
+                },
+              } : {})}>
               <span className="bubble-who">{m.pseudonym}</span><span>{m.text}</span>
             </div>
+            <MessageReactions counts={summary.counts} mine={summary.mine}
+              pickerOpen={pickerFor === m.id}
+              onPick={(kind) => { if (!mineMsg) void reactTo(m.id, kind) }} />
             <time className="msg-time" dateTime={new Date(m.at).toISOString()}>
               {new Date(m.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</time>
           </div>
-        ))}
+          )
+        })}
         <div ref={bottomRef} />
       </div>
       {notice && <p className="notice" role="alert">{notice}</p>}

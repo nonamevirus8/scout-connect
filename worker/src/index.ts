@@ -157,6 +157,9 @@ function json(req: Request, env: Env, body: unknown, status = 200): Response {
     headers: {
       'content-type': 'application/json',
       'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      'referrer-policy': 'no-referrer',
+      'x-frame-options': 'DENY',
       ...corsHeaders(req, env),
     },
   })
@@ -765,7 +768,7 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
        url.pathname === '/api/admin/super-password/set') && req.method === 'POST') {
     const body = await readJson(req)
     if (!owner || normEmail(body.email) !== owner) {
-      return fail(req, env, 'Super Admin email does not match.', 403)
+      return fail(req, env, 'Sign-in details do not match.', 403)
     }
     if (!env.SUPABASE_ANON_KEY) return fail(req, env, 'Email OTP is not configured yet.', 503)
     const record = await loadSuperPassword(env)
@@ -830,7 +833,7 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
         const e = await r?.json().catch(() => ({})) as { msg?: string; message?: string }
         return fail(req, env, e?.msg ?? e?.message ?? 'Could not send the email code. Please retry.', 502)
       }
-      return json(req, env, { ok: true, sent_to: owner, purpose })
+      return json(req, env, { ok: true, purpose }) // never echo the owner email
     }
     const code = str(body.code)
     if (!code || !/^\d{6,8}$/.test(code)) {
@@ -1193,7 +1196,13 @@ export default {
       }
       return fail(req, env, 'Not found', 404)
     } catch (e) {
-      return fail(req, env, e instanceof Error ? e.message : 'Server error', 500)
+      // Client-input errors are safe to show; internal errors (RPC /
+      // upstream messages) are logged server-side only, never leaked.
+      const msg = e instanceof Error ? e.message : ''
+      if (msg === 'Request body too large.' || msg === 'Expected a JSON object body.')
+        return fail(req, env, msg, 400)
+      console.error('worker error', msg)
+      return fail(req, env, 'Server error. Please try again.', 500)
     }
   },
 

@@ -820,3 +820,78 @@ html,body{overflow-x:hidden}
 /* About page: centered lede, cards inherit .steps grid */
 .prose .about-lede{text-align:center;font-size:1.08rem;max-width:640px;margin:0 auto 24px}
 .prose .about-lede strong{color:var(--primary-accent)}
+/* Tap-a-message reactions (1:1 + group) */
+.bubble.tappable{cursor:pointer;-webkit-tap-highlight-color:transparent}
+.bubble.tappable:active{transform:scale(.98)}
+.bubble.tappable:focus-visible{outline:2px solid var(--primary-accent);outline-offset:2px}
+.msg-reactions{display:flex;flex-direction:column;gap:4px}
+.msg-row.mine .msg-reactions{align-items:flex-end}
+.reaction-picker{display:flex;gap:2px;background:var(--bg-card);border:1px solid var(--border-color);
+  border-radius:999px;padding:4px 6px;box-shadow:0 6px 20px rgba(0,0,0,.18);animation:reaction-pop .15s ease}
+.reaction-picker button{border:0;background:none;font-size:1.25rem;line-height:1;
+  min-width:40px;min-height:40px;border-radius:999px;cursor:pointer;padding:6px}
+.reaction-picker button:hover,.reaction-picker button.picked{background:var(--accent,#eee);transform:scale(1.15)}
+.reaction-chips{display:flex;gap:4px;flex-wrap:wrap}
+.reaction-chips .chip{border:1px solid var(--border-color);background:var(--bg-card);color:var(--text-body);
+  border-radius:999px;padding:2px 9px;font-size:.82rem;min-height:28px;cursor:pointer}
+.reaction-chips .chip.mine{border-color:var(--primary-accent);background:var(--accent,#eee);font-weight:700}
+@keyframes reaction-pop{from{opacity:0;transform:translateY(4px) scale(.95)}to{opacity:1;transform:none}}
+@media(prefers-reduced-motion:reduce){.reaction-picker{animation:none}.bubble.tappable:active{transform:none}}
+/* Verification lives at the bottom of the matching interface */
+.matching-verify{display:grid;justify-items:center;gap:8px;margin-top:14px;width:100%}
+.matching-verify .turnstile{min-height:0}
+.matching-verify p{margin:0}
+/* Neat spacing: matching screen + verification at its bottom */
+.matching-wait{gap:10px;padding:40px 24px 28px}
+.matching-verify{margin-top:18px;padding-top:18px;border-top:1px solid var(--border-color);gap:10px}
+.matching-verify .turnstile{display:flex;justify-content:center;width:100%}
+.matching-verify .notice{width:100%;text-align:center}
+.matching-cancel{margin-top:14px}
+@media(max-width:640px){.matching-wait{padding:32px 18px 24px}.matching-verify{margin-top:14px;padding-top:14px}}
+
+/* ==== Professional polish: font + button discipline (2027-01-01) ==== */
+body{font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+h1,h2,h3{letter-spacing:-.015em;line-height:1.18}
+p,li{line-height:1.65}
+::selection{background:var(--primary-accent);color:var(--primary-btn-text)}
+/* One button discipline everywhere: same radius, height, weight */
+.primary,.ghost,.danger,.pill,.start-btn,.circle-btn,.next-btn{
+  min-height:44px;border-radius:14px;font-weight:700;font-size:.98rem;
+  display:inline-flex;align-items:center;justify-content:center;gap:8px;
+  padding:10px 22px;cursor:pointer;text-decoration:none;
+  transition:filter .15s ease,background-color .2s ease,color .2s ease,border-color .2s ease,transform .08s ease}
+.primary.big,.start-btn,.circle-btn{min-height:52px;font-size:1.02rem;border-radius:999px;padding:12px 28px}
+.ghost.small,.primary.small{min-height:38px;padding:7px 16px;font-size:.9rem;border-radius:12px}
+button:disabled{opacity:.55;cursor:not-allowed;transform:none!important}
+.primary:active:not(:disabled),.ghost:active:not(:disabled),.pill:active:not(:disabled){transform:scale(.98)}
+.pill{border:1px solid var(--border-color);background:var(--bg-card);color:var(--text-body);
+  min-height:38px;padding:7px 16px;border-radius:999px;font-size:.9rem}
+.pill:hover{border-color:var(--primary-accent);color:var(--primary-accent)}
+/* Dark/Light toggle: smaller, quiet */
+.theme-pill{min-height:34px;padding:5px 13px;font-size:.82rem;font-weight:700;
+  border-radius:999px;cursor:pointer;flex:none}
+.theme-pill:active{transform:scale(.97)}
+/* Nav bar: easy shortcuts, clear active page */
+.header-nav{gap:6px;align-items:center}
+.header-nav button{min-height:40px;padding:7px 14px;border-radius:999px;font-size:.97rem;color:var(--text-body)}
+.header-nav button:hover{background:var(--bg-card);color:var(--primary-accent);text-decoration:none}
+.header-nav button.active{background:var(--border-color);color:var(--text-heading)}
+.site-header{gap:14px;align-items:center}
+@media(max-width:640px){
+  .header-nav{gap:2px;overflow-x:auto;flex-wrap:nowrap;scrollbar-width:none}
+  .header-nav::-webkit-scrollbar{display:none}
+  .header-nav button{padding:7px 11px;font-size:.92rem;white-space:nowrap}
+  .brand strong{font-size:1.02rem}
+}
+/* Admin shortcuts: one-tap jump between sections */
+.admin-shortcuts{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+.admin-shortcuts .pill{min-height:36px}
+.admin-site-link{display:inline-flex;align-items:center}
+.admin-nav-item{border-radius:12px}
+.admin-main h1{letter-spacing:-.015em}
+input,select,textarea{font:inherit}
+.field input,.field select,.field textarea{border-radius:12px;min-height:46px}
+@media(prefers-reduced-motion:reduce){
+  .primary,.ghost,.pill,.theme-pill{transition:none}
+}

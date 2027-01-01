@@ -177,7 +177,7 @@ ok('meet preference toggle', entryPrefs.includes('Worldwide') && entryPrefs.incl
 ok('interests optional', entryPrefs.includes('Match by interests'))
 ok('no country dropdown', !app.includes('Choose your country'))
 const circleRoom = readFileSync('src/components/CircleRoom.tsx', 'utf8')
-ok('one quick check once a day', circleRoom.includes('One quick check') && circleRoom.includes('once a day'))
+ok('quick verification once a day at matching bottom', circleRoom.includes('Quick verification') && circleRoom.includes('once a day'))
 ok('circle worker exists', existsSync('worker-circle/src/index.ts'))
 const circleWorker = readFileSync('worker-circle/src/index.ts', 'utf8')
 ok('circle exactly five atomic DO', circleWorker.includes('GROUP_SIZE = 5') && circleWorker.includes('CircleDO'))
@@ -203,6 +203,26 @@ ok('password policy 12+ and confirm in UI', workerPw.includes('password.length <
 ok('forgot reset + settings change password UI', adminPw.includes('Forgot password? Reset with email code') && adminPw.includes('Change password') && adminPw.includes('setPasswordAndLoad'))
 ok('owner email cannot be moderator', workerPw.includes('cannot be a moderator account'))
 ok('no admin-key login copy in UI', !adminPw.includes('admin key + email code'))
+
+// --- Tap-a-message reactions + security hardening (2027-01-01) ---
+const reactionsSrc = readFileSync('src/components/Reactions.tsx','utf8')
+const circleWorkerSrc = readFileSync('worker-circle/src/index.ts','utf8')
+const headersSrc = readFileSync('public/_headers','utf8')
+ok('reactions: tap other message 1:1 picker+chips+broadcast', roverChat.includes('Tap to react') && roverChat.includes('msg-reaction') && roverChat.includes('MessageReactions') && reactionsSrc.includes('reaction-picker') && reactionsSrc.includes('reaction-chips'))
+ok('reactions: circle group server-side allowlist+own-msg+hold block', circleRoom.includes('/circle/react') && circleWorkerSrc.includes("'/circle/react'") && circleWorkerSrc.includes('Unknown reaction') && circleWorkerSrc.includes('cannot react to your own message'))
+ok('reactions: scout room group broadcast', readFileSync('src/components/ScoutRoom.tsx','utf8').includes('msg-reaction'))
+ok('security: owner email not in frontend', !adminPw.includes('manikmia2049') && !app.includes('manikmia2049') && adminPw.includes('loginKind'))
+ok('security: worker never echoes owner email / generic mismatch', !workerPw.includes('sent_to') && workerPw.includes('Sign-in details do not match.'))
+ok('security: headers CSP+nosniff+frame+permissions', headersSrc.includes('Content-Security-Policy') && headersSrc.includes('X-Content-Type-Options: nosniff') && headersSrc.includes('X-Frame-Options: DENY') && headersSrc.includes('Permissions-Policy'))
+ok('security: api nosniff + internal errors not leaked', workerPw.includes("'x-content-type-options': 'nosniff'") && workerPw.includes('Server error. Please try again.') && circleWorkerSrc.includes('safeEqual') && circleWorkerSrc.includes("'cache-control': 'no-store'"))
+
+ok('verification bottom of matching, no separate page', roverChat.includes('matching-verify') && circleRoom.includes('matching-verify') && !roverChat.includes('One quick check') && !circleRoom.includes('One quick check') && readFileSync('src/components/Turnstile.tsx','utf8').includes("appearance: 'interaction-only'"))
+
+ok('polish: smaller theme toggle + button discipline', css.includes('.theme-pill{min-height:34px') && css.includes('button discipline') && uiSrc.includes('☾ Dark'))
+ok('nav shortcuts + active page', uiSrc.includes("['/about', 'About']") && uiSrc.includes("aria-current={path === href ? 'page'") && app.includes('path={path}'))
+ok('admin nav shortcuts easy', adminPw.includes('admin-shortcuts') && adminPw.includes('View site'))
+ok('seo og share image + canonical + json-ld', indexHtml.includes('og:image') && indexHtml.includes('twitter:card') && indexHtml.includes('rel="canonical"') && indexHtml.includes('application/ld+json'))
+ok('about purpose clear', app.includes('Our purpose') && app.includes('find a friend beyond their own troop'))
 
 console.log(fail ? `\n${fail} FAILURES` : '\nALL PASS')
 process.exit(fail ? 1 : 0)

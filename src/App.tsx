@@ -75,6 +75,8 @@ const PAGES: Record<string, { title: string; body: React.ReactNode }> = {
         for you automatically. Chat messages are never stored, counters are
         real or shown as unavailable, and there are no fake people.</p></Card>
     </div>
+    <h2>Our purpose</h2>
+    <p>To help every Scout find a friend beyond their own troop — safely, anonymously, and in seconds. That is the whole purpose of Scout Connect: one good conversation at a time.</p>
     <h2>Why we built it</h2>
     <p>Scouting connects people across troops, districts and countries, but
       meeting a new Scout online should still feel safe and simple. Scout
@@ -278,7 +280,7 @@ export default function App() {
 
   const shell = (body: React.ReactNode, chat = false) => (
     <div className={path === '/' && !chat ? 'shell home-shell' : 'shell'}>
-      {!chat && <Header theme={theme} onToggleTheme={toggleTheme} navigate={navigate} />}
+      {!chat && <Header theme={theme} onToggleTheme={toggleTheme} navigate={navigate} path={path} />}
       <main className={chat ? 'page chat-page' : 'page'}>{body}</main>
       {!chat && <Footer navigate={navigate} />}
     </div>

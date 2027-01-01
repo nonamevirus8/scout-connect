@@ -34,7 +34,7 @@ export function ThemeToggle({ theme, onToggle }: { theme: 'light' | 'dark'; onTo
     <button type="button" className="theme-pill"
       aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
       aria-pressed={theme === 'dark'} onClick={onToggle}>
-      {theme === 'dark' ? 'Light mode' : 'Dark mode'}
+      {theme === 'dark' ? '☀ Light' : '☾ Dark'}
     </button>
   )
 }
@@ -71,10 +71,14 @@ export function EmptyState({ title, children }: { title: string; children?: Reac
 export function Skeleton({ label = 'Loading' }: { label?: string }) {
   return <div className="skeleton" role="status" aria-label={label} aria-busy="true" />
 }
-export function Header({ theme, onToggleTheme, navigate }: {
+export function Header({ theme, onToggleTheme, navigate, path = '/' }: {
   theme: 'light' | 'dark'; onToggleTheme: () => void
-  navigate: (path: string) => void
+  navigate: (path: string) => void; path?: string
 }) {
+  const links: Array<[string, string]> = [
+    ['/scout-strangers', 'Strangers'], ['/scout-circle', 'Circle'],
+    ['/about', 'About'], ['/safety', 'Safety'], ['/support', 'Support'],
+  ]
   return (
     <header className="site-header">
       <button type="button" className="brand brand-btn" onClick={() => navigate('/')}
@@ -83,9 +87,11 @@ export function Header({ theme, onToggleTheme, navigate }: {
       </button>
       <ThemeToggle theme={theme} onToggle={onToggleTheme} />
       <nav aria-label="Main" className="header-nav">
-        <button type="button" onClick={() => navigate('/scout-strangers')}>Strangers</button>
-        <button type="button" onClick={() => navigate('/scout-circle')}>Circle</button>
-        <button type="button" onClick={() => navigate('/safety')}>Safety</button>
+        {links.map(([href, label]) => (
+          <button key={href} type="button" className={path === href ? 'active' : ''}
+            aria-current={path === href ? 'page' : undefined}
+            onClick={() => navigate(href)}>{label}</button>
+        ))}
       </nav>
     </header>
   )

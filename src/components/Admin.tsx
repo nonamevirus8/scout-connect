@@ -46,7 +46,8 @@ interface RoomAlert {
 
 export default function Admin() {
   const [key, setKey] = useState('')
-  const [email, setEmail] = useState('manikmia2049@gmail.com')
+  const [email, setEmail] = useState('')
+  const [loginKind, setLoginKind] = useState<'super' | 'moderator'>('super')
   const [otpCode, setOtpCode] = useState('')
   const [otpToken, setOtpToken] = useState('')
   const [otpSent, setOtpSent] = useState(false)
@@ -57,7 +58,9 @@ export default function Admin() {
   const [changeCode, setChangeCode] = useState('')
   const [changePw, setChangePw] = useState('')
   const [changePw2, setChangePw2] = useState('')
-  const isSuperLogin = email.trim().toLowerCase() === 'manikmia2049@gmail.com'
+  // Owner email is never shipped in the frontend; the server alone
+  // knows and validates it. The toggle only picks which form shows.
+  const isSuperLogin = loginKind === 'super'
   const [role, setRole] = useState<'super_admin'|'moderator'|null>(null)
   const isSuper = role === 'super_admin'
   const [modAccounts, setModAccounts] = useState<Array<{email:string;created_at:string}>>([])
@@ -147,7 +150,7 @@ export default function Admin() {
         { email: email.trim().toLowerCase(), purpose },
         purpose === 'login' ? undefined : { key: '' })
       setOtpSent(true)
-      setNote('Code sent to manikmia2049@gmail.com — check inbox/spam, then enter it below.')
+      setNote('Code sent to your Super Admin email — check inbox/spam, then enter it below.')
     } catch (e) { setError(errorMessage(e, 'Could not send the email code.')) }
     finally { setBusy(false) }
   }
@@ -411,7 +414,19 @@ export default function Admin() {
 
       <main className="admin-main">
         <header className="admin-topbar">
-          <h1>{nav.find(([id]) => id === section)?.[2]}</h1>
+          <div>
+            <h1>{nav.find(([id]) => id === section)?.[2]}</h1>
+            {loaded && (
+              <div className="admin-shortcuts" role="group" aria-label="Admin shortcuts">
+                {nav.map(([id, icon, label]) => (
+                  <button key={id} type="button" aria-current={section === id ? 'page' : undefined}
+                    className={section === id ? 'pill active' : 'pill'}
+                    onClick={() => setSection(id)}>{icon} {label}</button>
+                ))}
+                <a className="pill admin-site-link" href="/" target="_blank" rel="noopener noreferrer">↗ View site</a>
+              </div>
+            )}
+          </div>
           <span className="muted small">{loaded && updatedAt
             ? `● Live · updated ${updatedAt.toLocaleTimeString()} · auto-refresh 15s`
             : 'Credentials are kept in memory only, never stored.'}</span>
@@ -427,8 +442,16 @@ export default function Admin() {
               : isSuperLogin && authMode === 'reset' ? 'Reset Super Admin password'
               : 'Welcome back'}</h2>
             <p className="muted">{isSuperLogin && authMode !== 'login'
-              ? 'Step 1: send a code to manikmia2049@gmail.com. Step 2: enter the code and choose your own password (12+ characters). Only you will know it — the server stores only a salted hash. After this, sign-in is password + email code (2-step); the old admin key stops working.'
-              : 'Super Admin (manikmia2049@gmail.com): your password + email code (2-step, full control). Moderator: enter your email + the access code the Super Admin gave you (limited access).'}</p>
+              ? 'Step 1: enter your Super Admin email and send a code to it. Step 2: enter the code and choose your own password (12+ characters). Only you will know it — the server stores only a salted hash. After this, sign-in is password + email code (2-step); the old admin key stops working.'
+              : 'Super Admin: your email + password + email code (2-step, full control). Moderator: your email + the access code the Super Admin gave you (limited access).'}</p>
+            <div className="pill-row" role="group" aria-label="Sign in as">
+              <button type="button" aria-pressed={isSuperLogin}
+                className={isSuperLogin ? 'pill active' : 'pill'}
+                onClick={() => { setLoginKind('super'); setOtpSent(false) }}>Super Admin</button>
+              <button type="button" aria-pressed={!isSuperLogin}
+                className={!isSuperLogin ? 'pill active' : 'pill'}
+                onClick={() => { setLoginKind('moderator'); setOtpSent(false); setAuthMode('login') }}>Moderator</button>
+            </div>
             <form onSubmit={(e) => { e.preventDefault();
               if (!isSuperLogin) { void load(); return }
               if (authMode !== 'login') {
@@ -437,7 +460,7 @@ export default function Admin() {
               } else if (!otpSent) void sendSuperOtp('login')
               else void verifyOtpAndLoad() }}>
               <label className="field"><span>Email</span>
-                <input type="email" value={email} autoComplete="username" placeholder="manikmia2049@gmail.com or moderator email"
+                <input type="email" value={email} autoComplete="username" placeholder={isSuperLogin ? "Super Admin email" : "Moderator email"}
                   onChange={(e) => setEmail(e.target.value)} /></label>
               {isSuperLogin && authMode !== 'login' ? (<>
                 <label className="field"><span>Email code</span>

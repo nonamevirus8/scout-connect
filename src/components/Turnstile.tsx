@@ -31,6 +31,9 @@ export default function Turnstile({ onToken }: { onToken: (t: string | null) => 
       ref.current.innerHTML = ''
       widgetId = window.turnstile.render(ref.current, {
         sitekey: SITE_KEY,
+        // Invisible unless Cloudflare needs interaction; the widget
+        // sits at the bottom of the matching screen, never its own page.
+        appearance: 'interaction-only',
         callback: (t: string) => cb.current(t),
         'expired-callback': () => { cb.current(null); if (widgetId) window.turnstile?.reset(widgetId) },
         'timeout-callback': () => { cb.current(null); if (widgetId) window.turnstile?.reset(widgetId) },

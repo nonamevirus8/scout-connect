@@ -26,7 +26,7 @@ interface Member {
   heldUntil: number | null; offences: number[]; lastSent: number[]
   meetPref: string; interests: string[]; lastJoinAt: number; lastSeenAt?: number
 }
-interface GroupMsg { id: string; memberId: string; pseudonym: string; text: string; at: number }
+interface GroupMsg { id: string; memberId: string; pseudonym: string; text: string; at: number; reactions?: Record<string, string> }
 interface Group {
   id: string; memberIds: string[]; messages: GroupMsg[]
   departedId: string | null; votes: Record<string, 'yes' | 'no'>
@@ -49,7 +49,14 @@ function cors(req: Request): Record<string, string> {
   }
 }
 const json = (req: Request, body: unknown, status = 200) =>
-  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...cors(req) } })
+  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', ...cors(req) } })
+
+function safeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false
+  let diff = 0
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i)
+  return diff === 0
+}
 
 async function memberId(token: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token))
@@ -153,7 +160,7 @@ export class CircleDO {
     const url = new URL(req.url)
     if (url.pathname.startsWith('/circle/admin/')) {
       const provided = req.headers.get('x-admin-key') ?? ''
-      if (!this.env.ADMIN_KEY || !provided || provided !== this.env.ADMIN_KEY)
+      if (!this.env.ADMIN_KEY || !provided || !safeEqual(provided, this.env.ADMIN_KEY))
         return json(req, { ok: false, error: 'Admin key required.' }, 401)
       const abody = req.method === 'POST' ? await req.json().catch(() => ({})) as Record<string, unknown> : {}
       if (url.pathname === '/circle/admin/reports' && req.method === 'GET') {
@@ -266,6 +273,30 @@ export class CircleDO {
       return json(req, { ...this.view(me), ai_status: aiStatus })
     }
 
+    if (url.pathname === '/circle/react' && req.method === 'POST') {
+      const g = me.groupId ? this.state.groups[me.groupId] : null
+      if (!g) return json(req, { ok: false, error: 'You are still waiting for your group of five.' }, 409)
+      const now = Date.now()
+      if (me.heldUntil && me.heldUntil > now)
+        return json(req, { ok: false, action: 'hold', error: 'You are on hold for admin review and cannot react right now.' }, 403)
+      const KINDS = ['heart', 'like', 'laugh', 'wow', 'clap', 'fire']
+      const kind = body.kind === null ? null : String(body.kind ?? '')
+      if (kind !== null && !KINDS.includes(kind))
+        return json(req, { ok: false, error: 'Unknown reaction.' }, 400)
+      const msg = g.messages.find((m) => m.id === String(body.message_id ?? ''))
+      if (!msg) return json(req, { ok: false, error: 'Message not found.' }, 404)
+      if (msg.memberId === id)
+        return json(req, { ok: false, error: 'You cannot react to your own message.' }, 400)
+      // Rate limit reactions like messages (shared 60s window, generous cap).
+      me.lastSent = me.lastSent.filter((t) => now - t < 60000)
+      if (me.lastSent.length >= 40) return json(req, { ok: false, error: 'Slow down a little.' }, 429)
+      me.lastSent.push(now)
+      msg.reactions = msg.reactions ?? {}
+      if (kind) msg.reactions[id] = kind; else delete msg.reactions[id]
+      await this.save()
+      return json(req, this.view(me))
+    }
+
     if (url.pathname === '/circle/leave' && req.method === 'POST') {
       this.state.queue = this.state.queue.filter((q) => q !== id)
       const g = me.groupId ? this.state.groups[me.groupId] : null
@@ -321,7 +352,7 @@ export default {
     // Bot check on join, verified by the existing staging API Worker
     // (its Turnstile secret never leaves that Worker).
     if (url.pathname === '/circle/join' && req.method === 'POST') {
-      const testOk = Boolean(env.TEST_KEY) && req.headers.get('x-circle-test-key') === env.TEST_KEY
+      const testOk = Boolean(env.TEST_KEY) && safeEqual(req.headers.get('x-circle-test-key') ?? '', env.TEST_KEY as string)
       if (!testOk) {
         const clone = req.clone()
         const body = await clone.json().catch(() => ({})) as Record<string, unknown>

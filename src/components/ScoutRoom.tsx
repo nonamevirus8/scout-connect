@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import Turnstile, { turnstileConfigured, verifyTurnstileToken } from './Turnstile'
 import { ReportDialog } from './RoverChat'
+import { MessageReactions, isReactionKind, reactionSummary, type ReactionKind } from './Reactions'
 import { AI_MODERATION_ENABLED, REPLACEMENT_CONSENT_POLICY, SCOUT_GROUP_MAX, SCOUT_GROUP_MIN, SCOUT_REPORT_HOLD_ENABLED } from '../lib/flags'
 import { moderateMessage } from '../lib/moderationClient'
 import {
@@ -88,7 +89,7 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
   /* Room channel: broadcast messages + presence for member count / moderator. */
   useEffect(() => {
     if (!room || !supabase) return
-    setMessages([]); setParticipants([]); setBlocked(new Set()); setHeld(new Set())
+    setMessages([]); setParticipants([]); setBlocked(new Set()); setHeld(new Set()); setMsgReactions({}); setPickerFor(null)
     const ch = supabase.channel(`room:${room.roomId}`, {
       config: { private: REALTIME_PRIVATE, broadcast: { self: false }, presence: { key: myKey.current } },
     })
@@ -107,6 +108,16 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
         }])
       }
     })
+      .on('broadcast', { event: 'msg-reaction' }, ({ payload }) => {
+        const p = payload as { msgId?: string; senderKey?: string; kind?: string | null }
+        if (typeof p.msgId !== 'string' || typeof p.senderKey !== 'string') return
+        if (p.kind !== null && !isReactionKind(p.kind)) return
+        setMsgReactions((r) => {
+          const next = { ...(r[p.msgId as string] ?? {}) }
+          if (p.kind) next[p.senderKey as string] = p.kind; else delete next[p.senderKey as string]
+          return { ...r, [p.msgId as string]: next }
+        })
+      })
       .on('broadcast', { event: 'hold' }, ({ payload }) => {
         const p = payload as { targetKey?: string }
         if (p.targetKey) setHeld((h) => new Set(h).add(p.targetKey as string))
@@ -222,6 +233,8 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
   }
 
   const [modNotice, setModNotice] = useState<string | null>(null)
+  const [msgReactions, setMsgReactions] = useState<Record<string, Record<string, string>>>({})
+  const [pickerFor, setPickerFor] = useState<string | null>(null)
   async function send() {
     const text = draft.trim()
     if (!text || !room || !canSend) return
@@ -246,6 +259,17 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
     })
   }
 
+  function reactTo(msgId: string, kind: ReactionKind | null) {
+    setMsgReactions((r) => {
+      const next = { ...(r[msgId] ?? {}) }
+      if (kind) next[myKey.current] = kind; else delete next[myKey.current]
+      return { ...r, [msgId]: next }
+    })
+    setPickerFor(null)
+    void chan.current?.send({ type: 'broadcast', event: 'msg-reaction',
+      payload: { msgId, senderKey: myKey.current, kind } })
+  }
+
   function toggleBlock(p: Participant) {
     setBlocked((prev) => {
       const next = new Set(prev)
@@ -261,7 +285,7 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
           <button type="button" className="ghost small" onClick={onBack}>← Back</button>
           {onToggleTheme && (
             <button type="button" className="theme-pill" aria-pressed={theme === 'dark'}
-              onClick={onToggleTheme}>{theme === 'dark' ? 'Light mode' : 'Dark mode'}</button>
+              onClick={onToggleTheme}>{theme === 'dark' ? '☀ Light' : '☾ Dark'}</button>
           )}
         </div>
         <h2 id="scout-lobby-title">{isModerator ? 'Moderate a Scout room' : 'Scout icebreaker rooms'}</h2>
@@ -321,7 +345,7 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
         <div className="row tight">
           {onToggleTheme && (
             <button type="button" className="theme-pill" aria-pressed={theme === 'dark'}
-              onClick={onToggleTheme}>{theme === 'dark' ? 'Light mode' : 'Dark mode'}</button>
+              onClick={onToggleTheme}>{theme === 'dark' ? '☀ Light' : '☾ Dark'}</button>
           )}
           <button type="button" className="danger" onClick={() => void leave()}>
             {isModerator ? 'Close room' : 'Leave'}</button>
@@ -407,17 +431,31 @@ export default function ScoutRoom({ member, mode = 'scout', theme, onToggleTheme
           <p className="muted">Say hello to the group and answer today’s icebreaker!
             Messages are not stored after the room closes.</p>
         )}
-        {visible.map((m) => (
+        {visible.map((m) => {
+          const summary = reactionSummary(msgReactions[m.id], myKey.current)
+          return (
           <div key={m.id} className={m.mine ? 'msg-row mine' : 'msg-row theirs'}>
-            <div className={m.mine ? 'bubble mine' : 'bubble theirs'}>
+            <div className={m.mine ? 'bubble mine' : 'bubble theirs tappable'}
+              {...(!m.mine && canSend ? {
+                role: 'button', tabIndex: 0, title: 'Tap to react',
+                'aria-label': `${m.pseudonym}: ${m.text}. Tap to react.`,
+                onClick: () => setPickerFor((cur) => (cur === m.id ? null : m.id)),
+                onKeyDown: (e: React.KeyboardEvent) => {
+                  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setPickerFor((cur) => (cur === m.id ? null : m.id)) }
+                },
+              } : {})}>
               <span className="bubble-who">{m.pseudonym}</span>
               <span>{m.text}</span>
             </div>
+            <MessageReactions counts={summary.counts} mine={summary.mine}
+              pickerOpen={pickerFor === m.id}
+              onPick={(kind) => { if (!m.mine) reactTo(m.id, kind) }} />
             <time className="msg-time" dateTime={new Date(m.at).toISOString()}>
               {new Date(m.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
             </time>
           </div>
-        ))}
+          )
+        })}
         <div ref={bottomRef} />
       </div>
 
