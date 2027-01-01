@@ -144,7 +144,7 @@ ok('app links after member entry, before lobby/room',
   app.indexOf("rpc('ensure_direct_member'") < app.indexOf('await ensureRealtimeAuth()')
   && app.indexOf('await ensureRealtimeAuth()') < app.indexOf('setInLobby(true)'))
 const rover = readFileSync('src/components/RoverChat.tsx', 'utf8')
-ok('rover private match channel', rover.includes('`match:${match.matchId}`')
+ok('rover private match channel', rover.includes('`match:${matchId}`')
   && rover.includes('private: REALTIME_PRIVATE'))
 ok('scout private room channel', scoutRoom.includes('`room:${room.roomId}`')
   && scoutRoom.includes('private: REALTIME_PRIVATE'))
@@ -243,6 +243,16 @@ ok('login history device audit', w2.includes('login.success') && w2.includes('lo
 ok('staff invite email link + password-set page', w2.includes('sendStaffInviteEmail') && w2.includes('/staff-invite#email=') && a2.includes('Set your staff password') && a2.includes('Copyable invite link') && m2.includes('/staff-invite'))
 ok('friendly errors only, no raw technical text', readFileSync('src/lib/supabase.ts','utf8').includes('raw API/database/stack text') && m2.includes('class ErrorBoundary') && m2.includes('Something went wrong') && !readFileSync('src/components/CircleRoom.tsx','utf8').includes('e instanceof Error ? e.message') && !app.includes('Backend not connected'))
 ok('circle close group + event delete', w2.includes('close-group') && circleWorkerSrc.includes('/circle/admin/close-group') && w2.includes('/api/admin/events/delete'))
+
+
+// Two-device realtime reliability (2027-01-01)
+const chatStore = readFileSync('src/lib/chatStore.ts','utf8')
+const rtAuth = readFileSync('src/lib/realtimeAuth.ts','utf8')
+ok('realtime ack/retry/sync/presence/read/unread', roverChat.includes("event: 'ack'") && roverChat.includes("'sync-request'") && roverChat.includes('presence: { key: member.id }') && roverChat.includes("event: 'read'") && roverChat.includes('unreadRef') && roverChat.includes('Not delivered'))
+ok('realtime honest connection status, no fake Connected', roverChat.includes("setConn('reconnecting')") && roverChat.includes('Reconnecting…') && roverChat.includes('ensureRealtimeAuth()'))
+ok('local per-conversation history, next clears, no server store', chatStore.includes('scout-connect.chat.') && chatStore.includes('mergeMessages') && roverChat.includes('clearChat(match.matchId)') && app.includes('resumeActiveChat'))
+ok('stale auth link repair path + migration', rtAuth.includes('relink_auth_user') && readFileSync('supabase/migrations/20270101_relink_auth_user.sql','utf8').includes('current_device_token()'))
+ok('two-device A-G test present', readFileSync('tests/two-device-realtime.mjs','utf8').includes('identical history'))
 
 console.log(fail ? `\n${fail} FAILURES` : '\nALL PASS')
 process.exit(fail ? 1 : 0)

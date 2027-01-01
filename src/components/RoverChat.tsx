@@ -3,6 +3,10 @@ import Turnstile, { turnstileConfigured, verifyTurnstileToken } from './Turnstil
 import { MatchingWait } from './ui'
 import { MessageReactions, isReactionKind, reactionSummary, type ReactionKind } from './Reactions'
 import { getDeviceToken } from '../lib/deviceToken'
+import { ensureRealtimeAuth } from '../lib/realtimeAuth'
+import {
+  clearChat, loadChat, mergeMessages, saveActiveChat, saveChat, type ChatMsg,
+} from '../lib/chatStore'
 import {
   API_URL, REALTIME_PRIVATE, errorMessage, isBannedError, parseIcebreaker, parseMatch, parsePublicStats, supabase,
   type MatchInfo, type Member, type Pool,
@@ -132,7 +136,7 @@ export function ReportDialog({ pool, matchId, roomId, reportedPseudonym, holdOnR
 const CHAT_SECONDS = 12 * 60
 const FRIEND_AFTER_SECONDS = 5 * 60
 
-interface Msg { id: string; mine: boolean; text: string; at: number }
+type Msg = ChatMsg
 
 export default function RoverChat({ member, initialMatch, jamboree, meetPref, theme, onToggleTheme, onBack, onBanned }: {
   member: Member
@@ -174,12 +178,23 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
   const [online, setOnline] = useState<number | null>(null)
   const [chatPaused, setChatPaused] = useState<string | null>(null)
   const [msgReactions, setMsgReactions] = useState<Record<string, Record<string, string>>>({})
+  const [conn, setConn] = useState<'connecting' | 'connected' | 'reconnecting' | 'offline'>('connecting')
+  const [partnerOnline, setPartnerOnline] = useState<boolean | null>(null)
+  const [unread, setUnread] = useState(0)
   const [pickerFor, setPickerFor] = useState<string | null>(null)
   const chan = useRef<ReturnType<NonNullable<typeof supabase>['channel']> | null>(null)
   const searchTimer = useRef<number | null>(null)
   const credited = useRef(false)
   const bottomRef = useRef<HTMLDivElement>(null)
   const typingTimer = useRef<number | null>(null)
+  const messagesRef = useRef<Msg[]>([])
+  const reactionsRef = useRef<Record<string, Record<string, string>>>({})
+  const seqRef = useRef(0)
+  const subscribedRef = useRef(false)
+  const matchRef = useRef<MatchInfo | null>(null)
+  const retryTimers = useRef(new Map<string, number>())
+  const lastTypingSent = useRef(0)
+  const unreadRef = useRef(0)
 
   // Admin chat controls apply to open sessions too: global chat /
   // maintenance pauses sending within 30 seconds (new-conversation
@@ -206,58 +221,262 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
     void supabase.rpc('credit_streaks', { p_match_id: matchId })
   }, [])
 
-  /* ---- chat channel ---- */
+  /* ---- chat channel: reliable realtime (2027-01-01 fix) ----
+   * Root cause of silent loss: broadcast is ephemeral and send()
+   * reports ok via REST fallback even when the private channel was
+   * denied (CHANNEL_ERROR), and the old code ignored channel status.
+   * Now: auth link is (re)ensured before subscribing, status is
+   * shown honestly, every message needs a partner ack with retry,
+   * reconnect triggers a peer sync so both devices converge to
+   * identical history, and history persists locally per
+   * conversation (never on the server). */
+  const persist = useCallback((matchId: string) => {
+    saveChat(matchId, {
+      messages: messagesRef.current,
+      reactions: reactionsRef.current,
+      mySeq: seqRef.current,
+      unread: unreadRef.current,
+    })
+  }, [])
+
+  const applyMessages = useCallback((matchId: string, next: Msg[]) => {
+    messagesRef.current = next
+    setMessages(next)
+    persist(matchId)
+  }, [persist])
+
+  const broadcast = useCallback((event: string, payload: Record<string, unknown>) => {
+    const ch = chan.current
+    if (!ch || !subscribedRef.current) return Promise.resolve('not-subscribed')
+    return ch.send({ type: 'broadcast', event, payload })
+  }, [])
+
+  const sendWire = useCallback((matchId: string, msg: Msg, attempt = 0) => {
+    void broadcast('msg', {
+      id: msg.id, text: msg.text, at: msg.at, seq: msg.seq,
+      matchId, sender: member.id,
+    }).then(() => {
+      // Delivery is proven only by the partner ack, never by send().
+      const prev = retryTimers.current.get(msg.id)
+      if (prev) window.clearTimeout(prev)
+      const t = window.setTimeout(() => {
+        const cur = messagesRef.current.find((m) => m.id === msg.id)
+        if (!cur || cur.delivered || cur.seen) return
+        if (attempt >= 4) {
+          applyMessages(matchId, messagesRef.current.map((m) =>
+            m.id === msg.id ? { ...m, failed: true } : m))
+          return
+        }
+        sendWire(matchId, cur, attempt + 1)
+      }, 3000)
+      retryTimers.current.set(msg.id, t)
+    })
+  }, [broadcast, member.id, applyMessages])
+
   useEffect(() => {
     if (!match || !supabase) return
+    const matchId = match.matchId
+    matchRef.current = match
     credited.current = false
-    setMessages([])
-    setMsgReactions({}); setPickerFor(null)
+    // Restore this conversation's local history (refresh / return).
+    const snap = loadChat(matchId)
+    seqRef.current = snap.mySeq
+    unreadRef.current = snap.unread
+    setUnread(snap.unread)
+    reactionsRef.current = snap.reactions
+    setMsgReactions(snap.reactions); setPickerFor(null)
+    messagesRef.current = snap.messages
+    setMessages(snap.messages)
     setEnded(null)
     setPartnerNick(null)
-    const ch = supabase.channel(`match:${match.matchId}`, { config: { private: REALTIME_PRIVATE, broadcast: { self: false } } })
-    chan.current = ch
-    ch.on('broadcast', { event: 'msg' }, ({ payload }) => {
-      const p = payload as { id?: string; text?: string }
-      if (typeof p.text === 'string' && p.text) {
-        setMessages((m) => [...m, { id: p.id ?? crypto.randomUUID(), mine: false, text: p.text as string, at: Date.now() }])
-      }
-      setTyping(false)
+    setConn('connecting'); setPartnerOnline(null)
+    subscribedRef.current = false
+    saveActiveChat({
+      matchId, partnerPseudonym: match.partnerPseudonym,
+      partnerCountry: match.partnerCountry, startedAt: match.startedAt,
+      friended: Boolean(match.friended),
     })
-      .on('broadcast', { event: 'typing' }, () => {
-        setTyping(true)
-        if (typingTimer.current) window.clearTimeout(typingTimer.current)
-        typingTimer.current = window.setTimeout(() => setTyping(false), 2500)
+    try { sessionStorage.setItem('scout-connect.in-chat', matchId) } catch { /* ignore */ }
+
+    let disposed = false
+    let ch: ReturnType<NonNullable<typeof supabase>['channel']> | null = null
+
+    const markRead = () => {
+      const ids = messagesRef.current.filter((m) => !m.mine).map((m) => m.id)
+      if (ids.length) void broadcast('read', { msgIds: ids.slice(-100), matchId })
+      if (unreadRef.current) {
+        unreadRef.current = 0; setUnread(0); persist(matchId)
+      }
+    }
+    const onVisible = () => { if (!document.hidden) markRead() }
+    document.addEventListener('visibilitychange', onVisible)
+    window.addEventListener('focus', onVisible)
+
+    const start = async () => {
+      // Retry auth linking here: entry may have failed transiently,
+      // and a stale link makes every private channel CHANNEL_ERROR.
+      const auth = await ensureRealtimeAuth()
+      if (disposed || !supabase) return
+      if (auth.status === 'unavailable') setConn('reconnecting')
+      ch = supabase.channel(`match:${matchId}`, {
+        config: {
+          private: REALTIME_PRIVATE,
+          broadcast: { self: false },
+          presence: { key: member.id },
+        },
       })
-      .on('broadcast', { event: 'nickname' }, ({ payload }) => {
-        const nick = (payload as { nick?: string }).nick
-        if (typeof nick === 'string' && nick.trim()) setPartnerNick(nick.trim().slice(0, 24))
+      chan.current = ch
+      ch.on('broadcast', { event: 'msg' }, ({ payload }) => {
+        const p = payload as { id?: string; text?: string; at?: number; seq?: number; matchId?: string; sender?: string }
+        if (p.matchId && p.matchId !== matchId) return // never leak across conversations
+        if (typeof p.text !== 'string' || !p.text || typeof p.id !== 'string') return
+        if (p.sender === member.id) return
+        const incoming: Msg = {
+          id: p.id, mine: false, sender: p.sender, text: p.text.slice(0, 2000),
+          at: typeof p.at === 'number' ? p.at : Date.now(),
+          seq: typeof p.seq === 'number' ? p.seq : 0,
+        }
+        const isNew = !messagesRef.current.some((m) => m.id === incoming.id)
+        applyMessages(matchId, mergeMessages(messagesRef.current, [incoming]))
+        void broadcast('ack', { msgId: incoming.id, matchId })
+        if (isNew) {
+          if (document.hidden || !document.hasFocus()) {
+            unreadRef.current += 1; setUnread(unreadRef.current); persist(matchId)
+            try { navigator.vibrate?.(40) } catch { /* ignore */ }
+          } else {
+            void broadcast('read', { msgIds: [incoming.id], matchId })
+          }
+        }
+        setTyping(false)
       })
-      .on('broadcast', { event: 'friend' }, () => { void refreshFriend(match.matchId) })
-      .on('broadcast', { event: 'msg-reaction' }, ({ payload }) => {
-        const p = payload as { msgId?: string; kind?: string | null }
-        if (typeof p.msgId !== 'string' || !p.msgId) return
-        if (p.kind !== null && !isReactionKind(p.kind)) return
-        setMsgReactions((r) => {
-          const next = { ...(r[p.msgId as string] ?? {}) }
-          if (p.kind) next.partner = p.kind; else delete next.partner
-          return { ...r, [p.msgId as string]: next }
+        .on('broadcast', { event: 'ack' }, ({ payload }) => {
+          const id = (payload as { msgId?: string }).msgId
+          if (!id) return
+          const t = retryTimers.current.get(id)
+          if (t) { window.clearTimeout(t); retryTimers.current.delete(id) }
+          applyMessages(matchId, messagesRef.current.map((m) =>
+            m.id === id ? { ...m, delivered: true, failed: false } : m))
         })
-      })
-      .on('broadcast', { event: 'ended' }, ({ payload }) => {
-        const reason = (payload as { reason?: string }).reason
-        setEnded(reason ?? 'Your partner ended the chat.')
-        creditStreaks(match.matchId)
-      })
-      .subscribe()
+        .on('broadcast', { event: 'read' }, ({ payload }) => {
+          const ids = (payload as { msgIds?: string[] }).msgIds ?? []
+          if (!ids.length) return
+          const set = new Set(ids)
+          applyMessages(matchId, messagesRef.current.map((m) =>
+            set.has(m.id) ? { ...m, delivered: true, seen: true, failed: false } : m))
+        })
+        .on('broadcast', { event: 'sync-request' }, ({ payload }) => {
+          const have = new Set((payload as { ids?: string[] }).ids ?? [])
+          const missing = messagesRef.current.filter((m) => !have.has(m.id)).slice(-200)
+          void broadcast('sync', {
+            matchId,
+            messages: missing.map((m) => ({
+              id: m.id, text: m.text, at: m.at, seq: m.seq,
+              sender: m.sender ?? (m.mine ? member.id : 'partner'),
+            })),
+            reactions: reactionsRef.current,
+          })
+        })
+        .on('broadcast', { event: 'sync' }, ({ payload }) => {
+          const p = payload as { matchId?: string; messages?: Array<Record<string, unknown>>; reactions?: Record<string, Record<string, string>> }
+          if (p.matchId && p.matchId !== matchId) return
+          const incoming: Msg[] = (p.messages ?? [])
+            .filter((m) => typeof m.id === 'string' && typeof m.text === 'string')
+            .map((m) => ({
+              id: m.id as string,
+              mine: m.sender === member.id,
+              sender: typeof m.sender === 'string' ? m.sender : undefined,
+              text: (m.text as string).slice(0, 2000),
+              at: typeof m.at === 'number' ? m.at : Date.now(),
+              seq: typeof m.seq === 'number' ? m.seq : 0,
+              delivered: m.sender === member.id ? true : undefined,
+            }))
+          if (incoming.length) {
+            applyMessages(matchId, mergeMessages(messagesRef.current, incoming))
+            const ackIds = incoming.filter((m) => !m.mine).map((m) => m.id)
+            for (const id of ackIds.slice(-50)) void broadcast('ack', { msgId: id, matchId })
+          }
+          if (p.reactions && typeof p.reactions === 'object') {
+            const merged = { ...reactionsRef.current }
+            for (const [id, r] of Object.entries(p.reactions)) {
+              merged[id] = { ...(merged[id] ?? {}), ...(r?.partner ? { partner: r.partner } : {}) }
+            }
+            reactionsRef.current = merged; setMsgReactions(merged); persist(matchId)
+          }
+        })
+        .on('broadcast', { event: 'typing' }, () => {
+          setTyping(true)
+          if (typingTimer.current) window.clearTimeout(typingTimer.current)
+          typingTimer.current = window.setTimeout(() => setTyping(false), 2500)
+        })
+        .on('broadcast', { event: 'nickname' }, ({ payload }) => {
+          const nick = (payload as { nick?: string }).nick
+          if (typeof nick === 'string' && nick.trim()) setPartnerNick(nick.trim().slice(0, 24))
+        })
+        .on('broadcast', { event: 'friend' }, () => { void refreshFriend(matchId) })
+        .on('broadcast', { event: 'msg-reaction' }, ({ payload }) => {
+          const p = payload as { msgId?: string; kind?: string | null }
+          if (typeof p.msgId !== 'string' || !p.msgId) return
+          if (p.kind !== null && !isReactionKind(p.kind)) return
+          const next = { ...(reactionsRef.current[p.msgId] ?? {}) }
+          if (p.kind) next.partner = p.kind; else delete next.partner
+          reactionsRef.current = { ...reactionsRef.current, [p.msgId]: next }
+          setMsgReactions(reactionsRef.current); persist(matchId)
+        })
+        .on('broadcast', { event: 'ended' }, ({ payload }) => {
+          const reason = (payload as { reason?: string }).reason
+          setEnded(reason ?? 'Your partner ended the chat.')
+          saveActiveChat(null)
+          creditStreaks(matchId)
+        })
+        .on('presence', { event: 'sync' }, () => {
+          const keys = Object.keys(ch?.presenceState() ?? {})
+          setPartnerOnline(keys.some((k) => k !== member.id))
+        })
+        .subscribe((status) => {
+          if (disposed) return
+          if (status === 'SUBSCRIBED') {
+            subscribedRef.current = true
+            setConn('connected')
+            void ch?.track({ online_at: new Date().toISOString() })
+            // Converge history + resend anything unacked.
+            void broadcast('sync-request', {
+              matchId, ids: messagesRef.current.map((m) => m.id).slice(-200),
+            })
+            for (const m of messagesRef.current) {
+              if (m.mine && !m.delivered && !m.seen) sendWire(matchId, m)
+            }
+            if (!document.hidden) markRead()
+          } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+            subscribedRef.current = false
+            setConn('reconnecting')
+            // Repair a stale auth link, then rejoin once.
+            void ensureRealtimeAuth().then(() => {
+              if (!disposed && ch && !subscribedRef.current) {
+                void supabase?.removeChannel(ch).then(() => { if (!disposed) void start() })
+              }
+            })
+          } else if (status === 'CLOSED') {
+            subscribedRef.current = false
+            if (!disposed) setConn('offline')
+          }
+        })
+    }
+    void start()
     void supabase.rpc('daily_icebreaker', { p_pool: 'rover' }).then(({ data }) => {
       setIcebreaker(parseIcebreaker(data))
     })
-    void refreshFriend(match.matchId)
-    const poll = window.setInterval(() => { void refreshFriend(match.matchId) }, 5000)
+    void refreshFriend(matchId)
+    const poll = window.setInterval(() => { void refreshFriend(matchId) }, 5000)
     return () => {
+      disposed = true
       window.clearInterval(poll)
-      void supabase?.removeChannel(ch)
-      chan.current = null
+      document.removeEventListener('visibilitychange', onVisible)
+      window.removeEventListener('focus', onVisible)
+      for (const t of retryTimers.current.values()) window.clearTimeout(t)
+      retryTimers.current.clear()
+      subscribedRef.current = false
+      if (ch) void supabase?.removeChannel(ch)
+      if (chan.current === ch) chan.current = null
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [match?.matchId])
@@ -418,36 +637,55 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
   }, [token, match, searching, autoBlocked])
 
   /* ---- chat actions ---- */
+  function queueMessage(text: string) {
+    if (!match) return
+    seqRef.current += 1
+    const msg: Msg = {
+      id: crypto.randomUUID(), mine: true, sender: member.id,
+      text: text.slice(0, 2000), at: Date.now(), seq: seqRef.current,
+    }
+    applyMessages(match.matchId, mergeMessages(messagesRef.current, [msg]))
+    // If the channel is still joining/reconnecting, the SUBSCRIBED
+    // handler resends every unacked message — nothing is dropped.
+    if (subscribedRef.current) sendWire(match.matchId, msg)
+  }
+
   function send() {
     const text = draft.trim()
     if (!text || !match || ended || chatPaused) return
-    const msg: Msg = { id: crypto.randomUUID(), mine: true, text: text.slice(0, 2000), at: Date.now() }
-    setMessages((m) => [...m, msg])
+    queueMessage(text)
     setDraft('')
-    void chan.current?.send({ type: 'broadcast', event: 'msg', payload: { id: msg.id, text: msg.text } })
   }
 
   function sendStarter(text: string) {
     if (!match || ended || chatPaused) return
-    const msg: Msg = { id: crypto.randomUUID(), mine: true, text, at: Date.now() }
-    setMessages((m) => [...m, msg])
-    void chan.current?.send({ type: 'broadcast', event: 'msg', payload: { id: msg.id, text } })
+    queueMessage(text)
+  }
+
+  function retryMessage(msg: Msg) {
+    if (!match) return
+    applyMessages(match.matchId, messagesRef.current.map((m) =>
+      m.id === msg.id ? { ...m, failed: false, at: Date.now() } : m))
+    sendWire(match.matchId, { ...msg, at: Date.now() })
   }
 
   function reactTo(msgId: string, kind: ReactionKind | null) {
-    setMsgReactions((r) => {
-      const next = { ...(r[msgId] ?? {}) }
-      if (kind) next.me = kind; else delete next.me
-      return { ...r, [msgId]: next }
-    })
+    const next = { ...(reactionsRef.current[msgId] ?? {}) }
+    if (kind) next.me = kind; else delete next.me
+    reactionsRef.current = { ...reactionsRef.current, [msgId]: next }
+    setMsgReactions(reactionsRef.current)
+    if (match) persist(match.matchId)
     setPickerFor(null)
-    void chan.current?.send({ type: 'broadcast', event: 'msg-reaction', payload: { msgId, kind } })
+    void broadcast('msg-reaction', { msgId, kind })
   }
 
   async function endChat(reason: string, opts: { block?: boolean; next?: boolean } = {}) {
     if (!match) return
-    void chan.current?.send({ type: 'broadcast', event: 'ended', payload: { reason } })
+    void broadcast('ended', { reason, matchId: match.matchId })
     creditStreaks(match.matchId)
+    saveActiveChat(null)
+    try { sessionStorage.removeItem('scout-connect.in-chat') } catch { /* ignore */ }
+    if (opts.next || opts.block) clearChat(match.matchId)
     await supabase?.rpc('end_match', { p_match_id: match.matchId })
     if (opts.block) setBlocked(true)
     if (opts.next) { setMatch(null); setEnded(null); setFriendState('none'); setFriended(false) }
@@ -462,7 +700,7 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
     const info = parseMatch(data)
     if (info?.friended) { setFriended(true); setFriendState('friends'); creditStreaks(match.matchId) }
     else setFriendState('requested')
-    void chan.current?.send({ type: 'broadcast', event: 'friend', payload: {} })
+    void broadcast('friend', { matchId: match.matchId })
   }
 
   async function respondFriend(accept: boolean) {
@@ -478,7 +716,7 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
     } else {
       setFriendState('none')
     }
-    void chan.current?.send({ type: 'broadcast', event: 'friend', payload: {} })
+    void broadcast('friend', { matchId: match.matchId })
   }
 
   function saveChatLocal() {
@@ -497,7 +735,7 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
     if (!nick) return
     setNickname(nick)
     setShowNick(false)
-    void chan.current?.send({ type: 'broadcast', event: 'nickname', payload: { nick } })
+    void broadcast('nickname', { nick })
   }
 
   /* ---- render: matching interface; verification only at its bottom.
@@ -554,7 +792,12 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
         <div className="chat-head-main">
           <strong id="rover-chat-title">{typing ? `${partnerLabel} is typing…` : partnerLabel}</strong>
           <span className="chat-online"><span className="online-dot" aria-hidden="true" />
-            {ended ? 'Disconnected' : online !== null ? `${online.toLocaleString()} online` : 'Connected'}
+            {ended ? 'Chat ended'
+              : conn !== 'connected' ? (conn === 'connecting' ? 'Connecting…' : 'Reconnecting…')
+              : partnerOnline ? 'Online now'
+              : partnerOnline === false ? 'Partner offline'
+              : online !== null ? `${online.toLocaleString()} online` : 'Connected'}
+            {unread > 0 ? ` · ${unread} new` : ''}
             {match.partnerCountry ? ` · ${match.partnerCountry}` : ''}</span>
         </div>
         <p className="timer" aria-label={friended ? 'Friends chat, no timer' : `${mins} minutes ${secs} seconds left`}>
@@ -644,6 +887,9 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
               onPick={(kind) => reactTo(m.id, kind)} />
             <time className="msg-time" dateTime={new Date(m.at).toISOString()}>
               {new Date(m.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
+              {m.mine && (m.failed
+                ? <button type="button" className="msg-retry" onClick={() => retryMessage(m)}> · Not delivered — tap to retry</button>
+                : m.seen ? ' · Seen ✓✓' : m.delivered ? ' · Delivered ✓' : ' · Sending…')}
             </time>
           </div>
           )
@@ -661,7 +907,7 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
             <div className="row">
               <button type="button" className="ghost" onClick={onBack}>Home</button>
               <button type="button" className="primary"
-                onClick={() => { setMatch(null); setEnded(null); setFriendState('none'); setFriended(false) }}>
+                onClick={() => { clearChat(match.matchId); saveActiveChat(null); setMatch(null); setEnded(null); setFriendState('none'); setFriended(false) }}>
                 New chat
               </button>
             </div>
@@ -677,7 +923,11 @@ export default function RoverChat({ member, initialMatch, jamboree, meetPref, th
           <input id="rover-msg" value={draft} maxLength={2000} autoComplete="off"
             placeholder={chatPaused ? 'Chat paused by admin' : 'Type a message...'} disabled={Boolean(chatPaused)} onChange={(e) => {
               setDraft(e.target.value)
-              void chan.current?.send({ type: 'broadcast', event: 'typing', payload: {} })
+              const t = Date.now()
+              if (t - lastTypingSent.current > 1500) {
+                lastTypingSent.current = t
+                void broadcast('typing', {})
+              }
             }} />
           <button type="submit" className="send-btn" aria-label="Send message" disabled={!draft.trim() || Boolean(chatPaused)}>➤</button>
         </form>

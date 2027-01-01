@@ -59,8 +59,24 @@ async function attempt(): Promise<RealtimeAuthResult> {
       linked = true
       return { status: 'linked', detail: rpcStatus }
     }
-    // conflict_member / conflict_auth / no_member: do not retry-loop or
-    // overwrite; private channels stay denied until admin/support resolves.
+    if (rpcStatus === 'conflict_member' || rpcStatus === 'conflict_auth') {
+      // The member is bound to a stale anonymous Auth user (session
+      // lost/expired server-side). Without repair every private
+      // channel is CHANNEL_ERROR and messages silently vanish.
+      // relink_auth_user() rebinds only with BOTH proofs the member
+      // already uses everywhere: this device token + a live Auth JWT
+      // (migration 20270101_relink_auth_user.sql). If the RPC is not
+      // applied yet this fails and we report unavailable honestly —
+      // the chat UI then shows a reconnecting state instead of
+      // pretending to be connected.
+      const { data: re, error: reErr } = await supabase.rpc('relink_auth_user')
+      const reStatus = reErr ? null : firstRow(re)?.status
+      if (reStatus === 'linked' || reStatus === 'already_linked') {
+        linked = true
+        return { status: 'linked', detail: `relinked:${rpcStatus}` }
+      }
+      return { status: 'unavailable', detail: rpcStatus }
+    }
     return { status: 'unavailable', detail: typeof rpcStatus === 'string' ? rpcStatus : 'unknown link result' }
   } catch (e) {
     return { status: 'unavailable', detail: e instanceof Error ? e.message : 'realtime auth failed' }

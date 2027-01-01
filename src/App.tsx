@@ -6,6 +6,7 @@ import { BeforeYouStart, MeetPreferencePicker, type MeetPreference } from './com
 import { Button, Card, Checkbox, EmptyState, Footer, Header, Notice } from './components/ui'
 import { getDeviceToken } from './lib/deviceToken'
 import { ensureRealtimeAuth } from './lib/realtimeAuth'
+import { loadActiveChat, saveActiveChat } from './lib/chatStore'
 import { initTawkControl, setTawkVisible } from './lib/tawk'
 import { AI_MODERATION_ENABLED, SCOUT_CIRCLE_ENABLED, SUPPORT_EMAIL, TEAM_EMAIL } from './lib/flags'
 import {
@@ -254,6 +255,41 @@ export default function App() {
   }, [member])
   useEffect(() => { if (path === '/') void loadHome() }, [path, loadHome])
 
+  /* Resume the same 1:1 conversation after refresh / leave-and-return.
+   * The match id + local history survive on this device; the server
+   * still verifies the match is ours and not ended (match_partner). */
+  const resumeActiveChat = useCallback(async (): Promise<boolean> => {
+    const active = loadActiveChat()
+    if (!active || !supabase || !savedProfile) return false
+    try {
+      const { data, error } = await supabase.rpc('ensure_direct_member', {
+        p_pseudonym: savedProfile.pseudonym, p_country: savedProfile.country, p_age_confirmed: true,
+      })
+      if (error) return false
+      const verified = parseMember(data, { pseudonym: savedProfile.pseudonym, country: savedProfile.country, pool: 'rover' })
+      if (!verified || verified.banned_at || verified.banned) return false
+      await ensureRealtimeAuth()
+      const { data: partner } = await supabase.rpc('match_partner', { p_match_id: active.matchId })
+      const info = parseMatch(partner)
+      if (!info || (info.status && /ended|closed/i.test(info.status))) {
+        saveActiveChat(null)
+        return false
+      }
+      setMember(verified)
+      setFriendMatch({ ...info, friended: info.friended || active.friended })
+      setInLobby(true)
+      return true
+    } catch { return false }
+  }, [savedProfile])
+
+  // Refresh while inside a chat returns to that same conversation.
+  useEffect(() => {
+    let inChat = false
+    try { inChat = Boolean(sessionStorage.getItem('scout-connect.in-chat')) } catch { /* ignore */ }
+    if (inChat && loadActiveChat()) void resumeActiveChat()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
   async function enterDirect(e: React.FormEvent, pool: 'rover' | 'scout' = 'rover') {
     e.preventDefault()
     setEntryError(null)
@@ -286,6 +322,9 @@ export default function App() {
       // throws; if unavailable, entry continues on the device-token flow
       // and private channels fail closed at RLS.
       await ensureRealtimeAuth()
+      // Returning user with a live conversation goes back to it
+      // (same history), not into a new matching queue.
+      if (loadActiveChat() && await resumeActiveChat()) return
       setInLobby(true)
     } catch (err) {
       setEntryError(errorMessage(err, 'Entry failed. Please try again.'))
@@ -309,7 +348,7 @@ export default function App() {
     return shell(
       <RoverChat member={member} initialMatch={friendMatch} jamboree={jamboree} meetPref={meetPref}
         theme={theme} onToggleTheme={toggleTheme}
-        onBack={() => { setFriendMatch(null); setInLobby(false); navigate('/') }}
+        onBack={() => { try { sessionStorage.removeItem('scout-connect.in-chat') } catch { /* ignore */ } setFriendMatch(null); setInLobby(false); navigate('/') }}
         onBanned={() => { setInLobby(false); navigate('/restricted') }} />, true)
   }
   if ((inScoutRoom || inModeratorRoom) && member) {

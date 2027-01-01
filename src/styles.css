@@ -931,3 +931,4 @@ input,select,textarea{font:inherit}
   .pill-row,.row{flex-wrap:wrap;max-width:100%}
   .field input,.field select,.field textarea{width:100%;max-width:100%}
 }
+.msg-retry{background:none;border:none;color:#c0392b;font:inherit;cursor:pointer;padding:0;text-decoration:underline}
