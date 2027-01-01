@@ -1,0 +1,14 @@
+name = "scout-circle-staging"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+[ai]
+binding = "AI"
+[[durable_objects.bindings]]
+name = "CIRCLE"
+class_name = "CircleDO"
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["CircleDO"]
+[observability]
+enabled = true
+# Secrets (never commit): ADMIN_KEY, TURNSTILE secret if used, TEST_KEY staging only

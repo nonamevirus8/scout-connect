@@ -1,0 +1,50 @@
+/*
+  X-Content-Type-Options: nosniff
+  Strict-Transport-Security: max-age=31536000; includeSubDomains
+  Referrer-Policy: no-referrer
+  X-Frame-Options: DENY
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()
+  Content-Security-Policy: default-src 'self'; script-src 'self' https://challenges.cloudflare.com https://embed.tawk.to; style-src 'self' 'unsafe-inline' https://embed.tawk.to; img-src 'self' data: blob: https://*.tawk.to; font-src 'self' data: https://*.tawk.to; media-src 'self' https://*.tawk.to; connect-src 'self' https://*.supabase.co wss://*.supabase.co https://*.workers.dev https://challenges.cloudflare.com https://*.tawk.to wss://*.tawk.to; frame-src https://challenges.cloudflare.com https://*.tawk.to; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'
+
+/
+  Content-Type: text/html; charset=utf-8
+/assets/*.js
+  Content-Type: text/javascript; charset=utf-8
+/assets/*.css
+  Content-Type: text/css; charset=utf-8
+
+/admin
+  X-Robots-Tag: noindex, nofollow
+  Cache-Control: no-store
+
+/admin
+  X-Robots-Tag: noindex, nofollow
+  Cache-Control: no-store
+
+/admin/*
+  X-Robots-Tag: noindex, nofollow
+  Cache-Control: no-store
+
+/system-admin/*
+  X-Robots-Tag: noindex, nofollow
+  Cache-Control: no-store
+
+/super-admin/*
+  X-Robots-Tag: noindex, nofollow
+  Cache-Control: no-store
+
+/moderator
+  X-Robots-Tag: noindex, nofollow
+  Cache-Control: no-store
+
+/moderator/*
+  X-Robots-Tag: noindex, nofollow
+  Cache-Control: no-store
+
+/restricted
+  X-Robots-Tag: noindex, nofollow
+  Cache-Control: no-store
+
+/staff-invite
+  X-Robots-Tag: noindex, nofollow
+  Cache-Control: no-store

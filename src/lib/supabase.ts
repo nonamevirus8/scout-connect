@@ -14,6 +14,16 @@ export const supabase: SupabaseClient | null =
     : null
 
 export const backendConnected = supabase !== null
+/** Private Realtime channels (Supabase Realtime Authorization).
+ * Enable ONLY after: (1) migrations 20261231_realtime_private.sql and
+ * 20261231_link_auth_user.sql run on staging with anonymous sign-ins
+ * enabled (src/lib/realtimeAuth.ts links auth.uid() to the member;
+ * device-token alone is not an Auth user), (2) two-session authorization
+ * tests pass. Note: with a session present, RPCs run as 'authenticated',
+ * so staging must confirm every RPC used is granted to that role.
+ * Default false so production chat is never broken by this flag. */
+export const REALTIME_PRIVATE =
+  (import.meta.env.VITE_REALTIME_PRIVATE as string | undefined) === 'true'
 export const API_URL = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/+$/, '')
 
 export type Pool = 'scout' | 'rover'
@@ -22,7 +32,6 @@ export interface Member {
   id: string
   pseudonym: string
   country: string
-  unit_code?: string | null
   pool: Pool
   banned_at?: string | null
   banned?: boolean | null
@@ -58,12 +67,6 @@ export interface Friend {
   started_at?: string | null
 }
 
-export interface LeaderRow {
-  unit_code: string
-  active_members: number
-  chats: number
-  week_start?: string | null
-}
 
 export interface ScoutRoomInfo {
   roomId: string
@@ -120,7 +123,6 @@ export function parseMember(data: unknown, fallback: Omit<Member, 'id'>): Member
     id,
     pseudonym: str(row, 'pseudonym') ?? fallback.pseudonym,
     country: str(row, 'country') ?? fallback.country,
-    unit_code: str(row, 'unit_code') ?? fallback.unit_code ?? null,
     pool: poolRaw === 'scout' || poolRaw === 'rover' ? poolRaw : fallback.pool,
     banned_at: str(row, 'banned_at'),
     banned: bool(row, 'banned', 'is_banned'),
@@ -162,7 +164,8 @@ export function parsePublicStats(data: unknown): PublicStats {
   if (!row) return { friendsMadeToday: null, scoutsOnline: null }
   return {
     friendsMadeToday: num(row, 'friends_made_today', 'friends_today', 'friendships_today', 'friends'),
-    scoutsOnline: num(row, 'scouts_online', 'online', 'online_now', 'members_online'),
+    scoutsOnline: num(row, 'online', 'online_now', 'members_online') ??
+      ((num(row, 'rovers_online') ?? 0) + (num(row, 'scouts_online') ?? 0) || null),
   }
 }
 
@@ -193,15 +196,53 @@ export function parseScoutRoom(data: unknown): ScoutRoomInfo | null {
   }
 }
 
-export function errorMessage(e: unknown, fallback = 'Something went wrong. Please try again.'): string {
+function rawErrorText(e: unknown): string {
   if (e instanceof Error && e.message) return e.message
   if (e && typeof e === 'object' && 'message' in e) {
     const m = (e as { message?: unknown }).message
-    if (typeof m === 'string' && m) return m
+    if (typeof m === 'string') return m
   }
+  return ''
+}
+
+/** User-facing errors are always friendly: raw API/database/stack text
+ *  is mapped to a simple message and never shown on the website. */
+export function errorMessage(e: unknown, fallback = 'Something went wrong. Please try again.'): string {
+  const raw = rawErrorText(e).trim()
+  if (!raw) return fallback
+  const m = raw.toLowerCase()
+  if (/banned|suspended|account.*restricted/.test(m))
+    return 'Your access is restricted right now. Please contact Support if you think this is a mistake.'
+  if (/too many|rate.?limit|wait a minute|sent recently|try again in|locked|lockout/.test(m))
+    return 'Too many tries. Please wait a little, then try again.'
+  if (/server error/.test(m)) return 'Something went wrong on our side. Please try again.'
+  if (/too old \(over 30 minutes\)/.test(m)) return 'That verification link is too old (over 30 minutes). Send a fresh link once and set the password right after clicking it.'
+  if (/different email/.test(m)) return 'That link belongs to a different email. Send a fresh link to your admin email and click that one.'
+  if (/must not contain your email name/.test(m)) return 'Password must not contain your email name. Choose a different long phrase.'
+  if (/expired|already used|invalid.*(link|invite|code)|invite not found/.test(m))
+    return 'This link is expired or already used. Please ask for a fresh link.'
+  if (/sign-in details do not match|invalid login|wrong password|password.*incorrect/.test(m))
+    return 'Sign-in details do not match. Please check and try again.'
+  if (/passwords do not match/.test(m)) return 'The two passwords do not match. Type the same password twice.'
+  if (/password must be at least/.test(m)) return 'Password must be at least 12 characters. A long phrase you remember is best.'
+  if (/bot check|verification|turnstile|captcha/.test(m))
+    return 'Please complete the quick verification, then try again.'
+  if (/maintenance|chat is paused|paused by admin|new conversations are paused/.test(m))
+    return 'Chat is briefly paused. Please try again soon.'
+  if (/report limit|reports per day/.test(m))
+    return 'You have reached today’s report limit. If someone is in danger, contact a trusted adult or local emergency services now.'
+  if (/failed to fetch|network|connection|offline|timed out|timeout/.test(m))
+    return 'Connection problem. Please check your internet and try again.'
+  if (/only system admin|only super admin|not allowed|permission|forbidden|unauthorized|admin sign-in required/.test(m))
+    return 'You do not have permission for this action.'
+  if (/valid email|enter a valid|https:\/\//.test(m) && !/http \d|api|worker|supabase/.test(m)) return raw
+  // Short, plain sentences from our own friendly server messages may pass;
+  // anything technical-looking falls back to the simple message.
+  const technical = /http \d|\bapi\b|worker|supabase|vite_|rpc|sql|postgres|stack|fetch|backend|configured|llama|kv\b|exception|undefined|null|json|token|secret|database|server error|internal/
+  if (!technical.test(m) && raw.length <= 180 && /^[A-Z]/.test(raw)) return raw
   return fallback
 }
 
 export function isBannedError(e: unknown): boolean {
-  return /banned|ban\b|suspended/i.test(errorMessage(e, ''))
+  return /banned|ban\b|suspended/i.test(rawErrorText(e))
 }
