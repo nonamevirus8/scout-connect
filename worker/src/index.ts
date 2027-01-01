@@ -827,7 +827,13 @@ async function handleAdmin(req: Request, env: Env, url: URL): Promise<Response> 
       }
       const r = await fetch(`${env.SUPABASE_URL}/auth/v1/otp`, {
         method: 'POST', headers: authHeaders,
-        body: JSON.stringify({ email: owner, create_user: true }),
+        // Default Supabase template is a sign-in LINK (no {{ .Token }}
+        // code; template locked on free plan without custom SMTP),
+        // so the link must land back on /admin where the frontend
+        // captures the session token from the URL hash. If the
+        // template later gains {{ .Token }}, typed codes also work.
+        body: JSON.stringify({ email: owner, create_user: true,
+          options: { email_redirect_to: 'https://scoutconnect.pages.dev/admin' } }),
       }).catch(() => null)
       if (!r?.ok) {
         const e = await r?.json().catch(() => ({})) as { msg?: string; message?: string }

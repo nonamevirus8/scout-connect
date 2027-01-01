@@ -131,6 +131,22 @@ export default function Admin() {
     finally { setBusy(false) }
   }
 
+  // Email sign-in LINK landing: Supabase default template sends a
+  // link, not a 6-digit code. Capture its session token from the
+  // URL hash, scrub the hash, and treat it as the verified email
+  // step (server re-validates owner email + freshness).
+  useEffect(() => {
+    const hash = new URLSearchParams(window.location.hash.replace(/^#/, ''))
+    const token = hash.get('access_token')
+    if (token) {
+      otpTokenRef.current = token
+      setOtpToken(token)
+      setOtpSent(true)
+      setNote('Email link verified ✅ Type your Super Admin email again, then choose your password below (or enter your password to sign in). Do not press Send again.')
+      window.history.replaceState(null, '', window.location.pathname)
+    }
+  }, [])
+
   // First-time setup vs normal sign-in, decided by the server.
   useEffect(() => {
     if (!API_URL) return
@@ -150,7 +166,7 @@ export default function Admin() {
         { email: email.trim().toLowerCase(), purpose },
         purpose === 'login' ? undefined : { key: '' })
       setOtpSent(true)
-      setNote('Code sent to your Super Admin email — check inbox/spam, then enter it below.')
+      setNote('Email sent — check inbox/spam/promotions. Click the sign-in link in it (it returns here verified), or enter the code if the email shows one.')
     } catch (e) { setError(errorMessage(e, 'Could not send the email code.')) }
     finally { setBusy(false) }
   }
@@ -165,7 +181,9 @@ export default function Admin() {
   async function verifyOtpAndLoad() {
     setError(null); setNote(null); setBusy(true)
     try {
-      await verifySuperOtp('login', otpCode)
+      if (!otpCode.trim() && otpTokenRef.current) {
+        // verified via email link already
+      } else await verifySuperOtp('login', otpCode)
       setNote('Email verified. Loading Super Admin…')
       await load()
     } catch (e) { setError(errorMessage(e, 'That code is wrong or expired.')); setBusy(false) }
@@ -185,7 +203,9 @@ export default function Admin() {
     }
     setBusy(true)
     try {
-      const token = await verifySuperOtp(authMode === 'reset' ? 'reset' : 'setup', otpCode)
+      const token = (!otpCode.trim() && otpTokenRef.current)
+        ? otpTokenRef.current
+        : await verifySuperOtp(authMode === 'reset' ? 'reset' : 'setup', otpCode)
       await call('/api/admin/super-password/set',
         { email: email.trim().toLowerCase(), password: newPassword },
         { key: '', otpToken: token })
